@@ -104,6 +104,10 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       retain_release_candidate: true
+      # Mandatory: inside this reusable call github.event_name still reads
+      # `push`, so without the explicit bypass the release-dedup skip would
+      # fire (tag at HEAD) and publish would find no candidate artifact.
+      bypass_release_dedup: true
     permissions:
       contents: read
 

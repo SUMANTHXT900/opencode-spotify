@@ -17,8 +17,13 @@ name: CI
 # release dedup: on a plain push, `git tag --points-at HEAD --list
 # 'v[0-9]*.[0-9]*.[0-9]*'` detects a release tag already pointing at HEAD and
 # skips the Windows jobs green (~5s), letting the tag-triggered release.yml
-# run (workflow_call, which always bypasses the skip fail-closed, as does
-# workflow_dispatch) perform the single authoritative Windows pass. Never use
+# run perform the single authoritative Windows pass. Dedup is bypassed
+# fail-closed by the reusable-call input `bypass_release_dedup` (mapped to
+# the BYPASS_DEDUP env var): release.yml always sets it true, because inside
+# a reusable call `github.event_name` still reads `push` (the caller
+# workflow's trigger event), never `workflow_call`, so event-name sniffing
+# cannot distinguish the release's own verification pass from the duplicate
+# main-push pass. workflow_dispatch also bypasses (full run). Never use
 # `[skip ci]` in release commit messages: GitHub would also skip the
 # tag-triggered release.yml runs.
 #
@@ -57,6 +62,11 @@ on:
         required: false
         default: false
         type: boolean
+      bypass_release_dedup:
+        description: "Force the full Windows pass even when a release tag points at HEAD (release.yml sets true; dedup would otherwise skip the jobs that produce the release-candidate artifact)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -89,6 +99,7 @@ jobs:
         id: route
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BYPASS_DEDUP: ${{ inputs.bypass_release_dedup }}
         run: node .github/scripts/classify-changes.mjs
 
       - name: Run workflow policy tests (Tier 1 ubuntu checks)

@@ -150,11 +150,17 @@ test("hasReleaseTag scans multi-line git tag output", () => {
   assert.equal(hasReleaseTag(null), false);
 });
 
-test("dedup bypass covers workflow_call and workflow_dispatch only", () => {
-  assert.equal(shouldBypassDedup("workflow_call"), true);
+test("dedup bypass is explicit: bypass flag forces full run, dispatch bypasses, push does not", () => {
+  // The release's own verification pass sets bypass_release_dedup (BYPASS_DEDUP):
+  // inside a reusable call github.event_name still reads `push`, so the
+  // bypass must be an explicit flag, not event-name sniffing.
+  assert.equal(shouldBypassDedup("push", true), true);
+  assert.equal(shouldBypassDedup("push", "true"), true);
   assert.equal(shouldBypassDedup("workflow_dispatch"), true);
+  assert.equal(shouldBypassDedup("workflow_call"), false);
   for (const event of ["push", "pull_request", "schedule", "", undefined]) {
     assert.equal(shouldBypassDedup(event), false, String(event));
+    assert.equal(shouldBypassDedup(event, false), false, String(event));
   }
 });
 
@@ -200,7 +206,7 @@ test("route: push without a release tag follows the tier", () => {
   );
 });
 
-test("route: pull_request never dedups on tags; call/dispatch run full", () => {
+test("route: pull_request never dedups on tags; dispatch runs full", () => {
   const pr = route({
     eventName: "pull_request",
     files: [M("plugin/src/cli/setup.ts")],
@@ -210,18 +216,42 @@ test("route: pull_request never dedups on tags; call/dispatch run full", () => {
   assert.equal(pr.tier, 2);
   assert.equal(pr.runChecksUnit, true);
   assert.equal(pr.runRenderPack, false);
-  for (const eventName of ["workflow_call", "workflow_dispatch"]) {
-    const bypassed = route({ eventName, files: [], tagListOutput: "" });
-    assert.deepEqual(
-      [bypassed.tier, bypassed.releaseTag, bypassed.runChecksUnit, bypassed.runRenderPack],
-      [3, false, true, true],
-      eventName,
-    );
-  }
+  const dispatched = route({ eventName: "workflow_dispatch", files: [], tagListOutput: "" });
+  assert.deepEqual(
+    [dispatched.tier, dispatched.releaseTag, dispatched.runChecksUnit, dispatched.runRenderPack],
+    [3, false, true, true],
+    "workflow_dispatch",
+  );
   const ambiguous = route({ eventName: "push", files: null, tagListOutput: "" });
   assert.deepEqual(
     [ambiguous.tier, ambiguous.runChecksUnit, ambiguous.runRenderPack],
     [3, true, true],
+  );
+});
+
+test("route: push with release tag at HEAD + bypass forces full Tier 3 (v0.6.1 release regression)", () => {
+  // v0.6.1 tag run read event=push with the tag at HEAD: without the
+  // explicit bypass both Windows jobs skipped and publish found no
+  // release-candidate artifact. release.yml now sets bypass_release_dedup.
+  const bypassed = route({
+    eventName: "push",
+    files: [M("plugin/src/services/playback.ts")],
+    tagListOutput: "v0.6.1\n",
+    bypassDedup: true,
+  });
+  assert.deepEqual(
+    [bypassed.tier, bypassed.releaseTag, bypassed.runChecksUnit, bypassed.runRenderPack],
+    [3, false, true, true],
+  );
+  // Same shape without the flag still dedups (the main-push duplicate skips).
+  const deduped = route({
+    eventName: "push",
+    files: [M("plugin/src/services/playback.ts")],
+    tagListOutput: "v0.6.1\n",
+  });
+  assert.deepEqual(
+    [deduped.tier, deduped.releaseTag, deduped.runChecksUnit, deduped.runRenderPack],
+    [3, true, false, false],
   );
 });
 

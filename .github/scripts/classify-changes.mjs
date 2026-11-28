@@ -27,9 +27,13 @@
  * Release dedup (Part A): on a plain `push`, `git tag --points-at HEAD
  * --list 'v[0-9]*.[0-9]*.[0-9]*'` detects whether a release tag already
  * points at HEAD. When it does, the Windows jobs skip green and the
- * tag-triggered release.yml run (workflow_call, which always bypasses this
- * skip fail-closed, as does workflow_dispatch) performs the single
- * authoritative Windows pass.
+ * tag-triggered release.yml run performs the single authoritative Windows
+ * pass. The release run opts out via the explicit BYPASS_DEDUP env var
+ * (ci.yml `bypass_release_dedup` input, set true by release.yml): inside a
+ * reusable-workflow call `github.event_name` still reads `push` (the caller
+ * workflow's trigger event), never `workflow_call`, so the bypass must be
+ * an explicit input, not event-name sniffing. workflow_dispatch always
+ * bypasses as well (full run).
  */
 
 import { execFileSync } from "node:child_process";
@@ -94,10 +98,14 @@ export function hasReleaseTag(tagListOutput) {
     .some(matchesReleaseTagPattern);
 }
 
-// workflow_call (release tags) and workflow_dispatch always bypass the
-// release-dedup skip fail-closed and run the full Windows pass.
-export function shouldBypassDedup(eventName) {
-  return eventName === "workflow_call" || eventName === "workflow_dispatch";
+// Explicit dedup bypass for the release's own verification pass
+// (ci.yml `bypass_release_dedup` input -> BYPASS_DEDUP env). release.yml
+// always sets it: without an explicit input the release run is
+// indistinguishable from the duplicate main-push run (both read
+// event=push with the tag at HEAD).
+export function shouldBypassDedup(eventName, bypassDedup = false) {
+  if (bypassDedup === true || bypassDedup === "true") return true;
+  return eventName === "workflow_dispatch";
 }
 
 export function classifyChangedFiles(files) {
@@ -119,8 +127,8 @@ export function classifyChangedFiles(files) {
   return 3;
 }
 
-export function route({ eventName, files, tagListOutput }) {
-  if (shouldBypassDedup(eventName)) {
+export function route({ eventName, files, tagListOutput, bypassDedup = false }) {
+  if (shouldBypassDedup(eventName, bypassDedup)) {
     return {
       tier: 3,
       releaseTag: false,
@@ -265,13 +273,15 @@ function writeOutputs(result) {
 function main() {
   const eventName =
     process.env.EVENT_NAME ?? process.env.GITHUB_EVENT_NAME ?? "";
-  if (shouldBypassDedup(eventName)) {
+  const bypassDedup =
+    process.env.BYPASS_DEDUP === "true" || process.env.BYPASS_DEDUP === true;
+  if (shouldBypassDedup(eventName, bypassDedup)) {
     writeOutputs({
       tier: 3,
       releaseTag: false,
       runChecksUnit: true,
       runRenderPack: true,
-      reason: `${eventName} bypasses routing fail-closed (full run)`,
+      reason: `${eventName || "unknown"}${bypassDedup ? " + bypass_release_dedup" : ""} bypasses routing fail-closed (full run)`,
     });
     return;
   }
