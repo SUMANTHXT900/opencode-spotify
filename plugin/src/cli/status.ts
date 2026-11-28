@@ -1,7 +1,7 @@
 import { BRIDGE_PORT, BRIDGE_PROTOCOL, MIN_OPENCODE, MIN_SPICETIFY } from "./compat.ts"
 import { compatibilityLabel } from "./plan.ts"
 import { inspectMarketplace } from "./marketplace.ts"
-import { resolvePluginChannels, pluginAvailableUpdate } from "./update-plan.ts"
+import { resolvePluginChannels, pluginAvailableUpdate, shouldAdvertiseBeta } from "./update-plan.ts"
 import {
   availableUpdate,
   inspectDependencies,
@@ -309,7 +309,7 @@ export async function runStatus(ctx: OperationContext): Promise<number> {
   ctx.ui.kv("Platform", report.platform)
   ctx.ui.kv("OpenCode", report.opencode.version ?? "not detected")
   ctx.ui.kv("Global config", report.opencode.globalConfig ?? "unknown")
-  ctx.ui.kv("Plugin", report.registration.registered
+  ctx.ui.kv("OpenCode Spotify", report.registration.registered
     ? `${report.versions.plugin.installed ?? "unknown"}${report.registration.local ? " (local development)" : ""}`
     : report.registration.state === "unknown"
       ? "unknown (inspection failed; rerun doctor)"
@@ -324,7 +324,12 @@ export async function runStatus(ctx: OperationContext): Promise<number> {
   } else {
     ctx.ui.kv("Latest stable", report.versions.plugin.latest ?? "not published / unknown")
   }
-  if (channels.beta) ctx.ui.kv("Latest beta", channels.beta)
+  // ISS-5: a beta older than (or equal to) the installed/stable version is
+  // never advertised. `channels.beta` is the raw registry tag; only a
+  // strictly newer beta earns the "Latest beta" line.
+  if (channels.beta && shouldAdvertiseBeta(report.versions.plugin.installed, channels.beta)) {
+    ctx.ui.kv("Latest beta", channels.beta)
+  }
   ctx.ui.kv("Spotify", report.spotify.installed ? (report.spotify.store ? "Store build detected" : "desktop detected") : "not detected")
   ctx.ui.kv("Spicetify", report.spicetify.available
     ? `${report.spicetify.version ?? "version unknown"} (${report.spicetify.ownerLabel})`
@@ -335,16 +340,21 @@ export async function runStatus(ctx: OperationContext): Promise<number> {
   ctx.ui.kv("Marketplace", report.marketplace.installed
     ? (report.marketplace.registered ? "installed; registered" : "installed; not registered")
     : "not installed")
-  ctx.ui.kv("Bridge protocol", `${report.bridge.protocol}`)
-  ctx.ui.kv("Credentials", report.bridge.credentialValid
-    ? "valid shape (values are never displayed)"
-    : report.bridge.credentialFile ? "present but invalid or unreadable" : "not provisioned")
-  const portText = report.port.busy
-    ? `127.0.0.1:${report.port.port} in use (${report.port.owner === "this-plugin" ? "this plugin" : "unknown owner"})`
-    : `127.0.0.1:${report.port.port} available`
-  ctx.ui.kv("Port", portText)
-  if (report.port.conflict) {
-    ctx.ui.warn(`Loopback port ${report.port.port} is unavailable and not proven to belong to this plugin; it was not touched.`)
+  // UX-1: low-level internals (bridge protocol version, loopback port,
+  // credential shape) stay inside `doctor` / `--verbose`. Normal flows say
+  // only OpenCode Spotify plus the prerequisite surface (Spotify/Spicetify).
+  if (ctx.options.verbose) {
+    ctx.ui.kv("Bridge protocol", `${report.bridge.protocol}`)
+    ctx.ui.kv("Credentials", report.bridge.credentialValid
+      ? "valid shape (values are never displayed)"
+      : report.bridge.credentialFile ? "present but invalid or unreadable" : "not provisioned")
+    const portText = report.port.busy
+      ? `127.0.0.1:${report.port.port} in use (${report.port.owner === "this-plugin" ? "this plugin" : "unknown owner"})`
+      : `127.0.0.1:${report.port.port} available`
+    ctx.ui.kv("Port", portText)
+    if (report.port.conflict) {
+      ctx.ui.warn(`Loopback port ${report.port.port} is unavailable and not proven to belong to this plugin; it was not touched.`)
+    }
   }
   ctx.ui.kv("Registration", report.ownership.registrationLabel)
   ctx.ui.kv("Runtime", "not probed (registration does not prove a live connection)")

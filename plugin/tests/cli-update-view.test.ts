@@ -225,7 +225,7 @@ test("overview renders the availability table with local, registry-older, and of
   assert.ok(ui.lines.includes("Update check"))
   assert.ok(ui.lines.includes("OpenCode Spotify: 0.5.7 -> 0.6.0"))
   assert.ok(ui.lines.includes("Spicetify: 2.46.7 -> 2.47.0 (winget)"))
-  assert.ok(ui.lines.includes("Bridge: installed; registration current"))
+  assert.ok(ui.lines.includes("Spotify integration: installed; registration current"))
 
   const offline = fakeUi()
   renderUpdateOverview(offline, model({ plugin: { status: "unknown", target: null, latest: null, error: "Offline mode: registry not queried" } }), {
@@ -415,8 +415,8 @@ test("plan view strips callbacks and renders verification-only steps", () => {
   const ui = fakeUi()
   renderUpdatePlan(ui, view)
   assert.ok(ui.lines.includes("Update plan"))
-  assert.ok(ui.lines.includes("1. Replace the global registration"))
-  assert.ok(ui.lines.includes("2. Verify the registration (verification only)"))
+  assert.ok(ui.lines.includes("[1/2] Replace the global registration"))
+  assert.ok(ui.lines.includes("[2/2] Verify the registration (verification only)"))
 
   const empty = fakeUi()
   renderUpdatePlan(empty, { title: "Update plan", steps: [] })
@@ -633,7 +633,7 @@ test("summary renders keys, warnings, and next steps", () => {
   }))
   assert.ok(ui.lines.includes("Update summary"))
   assert.ok(ui.lines.includes("Plugin: updated to 0.6.0 (verified)"))
-  assert.ok(ui.lines.includes("Bridge: prepared; apply pending"))
+  assert.ok(ui.lines.includes("Spotify integration: prepared; apply pending"))
   assert.ok(ui.lines.includes("Spicetify: updated to 2.47.0 (winget)"))
   assert.ok(ui.lines.includes("warn: Spicetify was upgraded separately."))
   assert.ok(ui.lines.some((line) => line.includes("spicetify apply")))

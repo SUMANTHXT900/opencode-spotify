@@ -3,7 +3,8 @@
 // Presentation only: every version comparison, channel decision, downgrade
 // guard, and update target is computed by the backend (`update-plan.ts`).
 // This module renders the backend's verdicts, asks for a selection and plan
-// consent, and prints the final summary. It never compares versions itself,
+// consent, and prints the final summary. Version checks reuse the backend's
+// canonical `shouldAdvertiseBeta` helper; no ad-hoc comparisons live here,
 // so passing an "outdated" status with any target strings renders an update
 // exactly as reported.
 import type {
@@ -15,6 +16,7 @@ import type {
   VersionInfo,
 } from "../types.ts"
 import type { PluginUpdateInfo, PluginUpdateStatus, UpdateAvailability } from "../update-plan.ts"
+import { shouldAdvertiseBeta } from "../update-plan.ts"
 
 // Mirrors the canonical values in spicetify.ts. Kept local so this screen
 // module has no backend runtime imports; the guidance test pins the command
@@ -205,7 +207,7 @@ export function pluginAvailabilityLine(view: PluginUpdateView): string {
         : `${installed} (update target unavailable; no install will run)`
     case "current": {
       if (!view.installed) return "not installed or version unknown (state unknown)"
-      const betaNote = view.beta && view.beta !== view.installed ? `; beta ${view.beta} published` : ""
+      const betaNote = view.beta && shouldAdvertiseBeta(view.installed, view.beta) ? `; beta ${view.beta} published` : ""
       return `${installed} (current${betaNote})`
     }
     case "registry-older":
@@ -259,7 +261,7 @@ export function renderUpdateOverview(ui: Ui, model: UpdateViewModel, options: Up
   ui.section("Update check")
   ui.kv("OpenCode Spotify", pluginAvailabilityLine(model.plugin))
   ui.kv("Spicetify", spicetifyAvailabilityLine(model.spicetify))
-  ui.kv("Bridge", bridgeAvailabilityLine(model.bridge))
+  ui.kv("Spotify integration", bridgeAvailabilityLine(model.bridge))
 
   if (model.plugin.local) {
     ui.warn("The registered plugin is a local development path. Updates never replace it without an explicit choice.")
@@ -572,7 +574,7 @@ export function renderUpdatePlan(ui: Ui, plan: UpdatePlan): void {
     return
   }
   plan.steps.forEach((step, index) => {
-    ui.bullet(`${index + 1}. ${step.description}${step.mutates ? "" : " (verification only)"}`)
+    ui.bullet(`[${index + 1}/${plan.steps.length}] ${step.description}${step.mutates ? "" : " (verification only)"}`)
   })
 }
 
@@ -714,7 +716,7 @@ export function createUpdateSummary(input: UpdateSummaryInput): UpdateSummary {
 export function renderUpdateSummary(ui: Ui, summary: UpdateSummary): void {
   ui.section("Update summary")
   ui.kv("Plugin", summary.plugin)
-  ui.kv("Bridge", summary.bridge)
+  ui.kv("Spotify integration", summary.bridge)
   ui.kv("Spicetify", summary.spicetify)
   for (const warning of summary.warnings) ui.warn(warning)
   if (summary.nextSteps.length) ui.line("")

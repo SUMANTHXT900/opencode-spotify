@@ -1,4 +1,4 @@
-// Packaging + runtime compatibility gates (V0.6.0-beta.3, WP-B lightweight).
+// Packaging + runtime compatibility gates (V0.6.1, UX-1 + DEP-1).
 //
 // Fast, local counterpart to scripts/verify-package.mjs. The authoritative
 // consumer gate (packed tarball -> isolated prefix -> real payload probes)
@@ -6,21 +6,22 @@
 // milliseconds so a regression cannot reach that gate unnoticed:
 //
 //   - beta.3 distribution metadata (name/version/exports/files/bin/engines)
-//   - the Ink/React/@inkjs/ui stack follows a bounded tilde policy
-//     (~7.1.1 means >=7.1.1 <7.2.0): mature UI deps float on patches only,
-//     never minors. This fast suite is intentionally stricter than the packed
-//     verifier (which tolerates an exact pin during iteration): `test:fast`
-//     requires `~`, so a temporary exact pin fails here before it can drift.
-//     Version ranges belong in the manifest (WP-C owns
-//     manifest/lock/ink.ts and removed the duplicate INK_DEPENDENCIES
-//     constants); this file asserts pin FORMAT plus reviewed lock
-//     consistency, never hard-coded versions, so isolated candidates use
-//     the same policy without editing this file
-//   - the coordinated SDK/renderer/Solid set stays exact but versions are
-//     read from the manifest/lock (never hard-coded)
-//   - every bare runtime import in the shipped source is a production dep
+//   - post-Ink manifest (v0.6.1, UX-1): zero Ink/React in ANY manifest
+//     section (dependencies/devDependencies/peerDependencies/
+//     peerDependenciesMeta/optionalDependencies). The old bounded-tilde
+//     Ink policy is deleted with the stack itself.
+//   - the coordinated host-coupled set (@opentui/core, @opentui/solid,
+//     solid-js, @opencode/plugin) stays exact hard runtime deps — never
+//     peers, never optional (beta.2 shipped optional peers and consumer
+//     installs skipped them, killing the TUI; the host does not inject
+//     them — versions are read from the manifest/lock, never hard-coded).
+//   - DEP-1 targeted overrides (rimraf v6+, otel 2.12.1 pins, nested
+//     glob ^13 for babel-plugin-module-resolver) are honored by the
+//     reviewed lockfile: no deprecated glob major (<12) anywhere.
+//   - every bare runtime import in the shipped source is a production dep,
+//     and no shipped source imports the deleted Ink/React stack.
 //   - installer startup with injected mocks never reaches a real executable
-//     and the plain fallback remains independent of Ink/React
+//     and the plain fallback runs without any TUI framework.
 //
 // Expensive duplicated coverage (tsc CLI/PS builds, compiled CLI startup,
 // Node server load, Bun TUI smoke) was removed here on purpose: those exact
@@ -63,26 +64,10 @@ function coreSemver(version: string): { major: number; minor: number; patch: num
 }
 
 /**
- * Bounded patch policy: the manifest range must use "~", and its
- * core must be lock-consistent: same major.minor as the reviewed lockfile
- * resolution, with the lock patch >= the manifest floor (the lock is the
- * reviewed resolution, so it may float above the floor but never below it
- * or across minors). Temporary candidates use this same policy.
+ * Major of a core semver (leading ~, ^, >=, =, whitespace tolerated).
  */
-function assertTildeFormatAndLock(name: string): void {
-  const pin = manifest.dependencies?.[name]
-  assert.match(String(pin ?? ""), /^~\d+\.\d+\.\d+$/,
-    `${name} must use a stable, patch-only tilde range`)
-  const locked = lock.packages?.[`node_modules/${name}`]?.version
-  assert.ok(typeof locked === "string" && locked.length > 0,
-    `${name} must have a reviewed lockfile resolution (got ${JSON.stringify(locked)})`)
-  const floor = coreSemver(pin)
-  const resolved = coreSemver(locked)
-  assert.equal(floor.major, resolved.major, `${name} major must match the reviewed lock (${pin} vs ${locked})`)
-  assert.equal(floor.minor, resolved.minor,
-    `${name} minor must match the reviewed lock: bounded ~ policy never crosses minors (${pin} vs ${locked})`)
-  assert.ok(resolved.patch >= floor.patch,
-    `${name} lock patch must not sit below the manifest floor (${pin} vs ${locked})`)
+function semverMajor(version: string): number {
+  return coreSemver(version).major
 }
 
 /** Exact coordinated pin: no range prefix, full semver, matches the lock. */
@@ -187,39 +172,75 @@ test("distribution metadata is coherent across manifest, compat and lockfile", (
 })
 
 // ---------------------------------------------------------------------------
-// beta.2 regression: hard deps; tilde for mature Ink trio, exact for SDK set
+// Post-Ink manifest (v0.6.1, UX-1 + DEP-1): zero Ink/React anywhere; exact
+// hard deps for the host-coupled set (beta.2 regression); DEP-1 overrides
+// honored by the reviewed lockfile.
 // ---------------------------------------------------------------------------
 
-test("Ink trio follows bounded tilde policy; SDK/renderer/Solid stay exact (beta.2 regression)", () => {
-  // Mature Ink stack: patch-float only. Ranges belong in the manifest
-  // (WP-C owns manifest/lock/ink.ts); format + reviewed-lock consistency
-  // are asserted here with no hard-coded versions and no constant imports.
-  for (const name of ["ink", "react", "@inkjs/ui"]) {
-    assertTildeFormatAndLock(name)
-    assert.equal(manifest.peerDependencies?.[name], undefined,
-      `${name} must not be a peer (beta.2 shipped optional peers and consumer installs skipped them)`)
-    assert.equal(manifest.peerDependenciesMeta?.[name], undefined,
-      `${name} must not linger in peerDependenciesMeta (the optional-peer fiction)`)
-    assert.equal(manifest.optionalDependencies?.[name], undefined,
-      `${name} must not be optional: the CLI/TUI cannot run without it`)
-  }
-
-  // Coordinated SDK/renderer/Solid set: exact pins, but versions are read
-  // from the manifest+lock (never hard-coded here) so isolated candidates
-  // pass after a coordinated bump without editing this file.
-  for (const name of ["@opentui/core", "@opentui/solid", "solid-js"]) {
-    assertExactCoordinated(name)
+test("post-Ink manifest: no Ink/React in any section; host-coupled set stays exact and hard (beta.2 regression)", () => {
+  // UX-1: the Ink/React stack is deleted from the manifest completely — not
+  // moved to dev, peers, or optional. react-reconciler/yoga-layout were
+  // Ink transitives and must never surface as direct (or peer/optional)
+  // entries either; the dev-only Ink test helpers go with them.
+  for (const name of ["ink", "react", "react-dom", "react-reconciler", "@inkjs/ui",
+    "yoga-layout", "ink-testing-library", "@types/react"]) {
+    assert.equal(manifest.dependencies?.[name], undefined,
+      `${name} must not be a runtime dependency (UX-1 removed the Ink stack)`)
+    assert.equal(manifest.devDependencies?.[name], undefined,
+      `${name} must not linger in devDependencies`)
     assert.equal(manifest.peerDependencies?.[name], undefined,
       `${name} must not be a peer`)
     assert.equal(manifest.peerDependenciesMeta?.[name], undefined,
       `${name} must not linger in peerDependenciesMeta`)
     assert.equal(manifest.optionalDependencies?.[name], undefined,
       `${name} must not be optional`)
+    assert.equal(lock.packages?.[`node_modules/${name}`]?.version, undefined,
+      `${name} must have no reviewed lockfile resolution`)
   }
-  assert.equal(manifest.devDependencies?.ink, undefined,
-    "ink must not be dev-only: the compiled CLI imports it dynamically at runtime")
-  assert.equal(manifest.devDependencies?.react, undefined,
-    "react must not be dev-only: the compiled CLI imports it dynamically at runtime")
+
+  // beta.2 regression: the coordinated host-coupled set stays exact and
+  // hard. Optional peers are skipped in consumer installs and the OpenCode
+  // 2.4.2 host does not inject these modules, so peering them kills the TUI
+  // while the server keeps loading. Versions are read from the
+  // manifest+lock (never hard-coded) so isolated candidates pass after a
+  // coordinated bump without editing this file.
+  for (const name of ["@opentui/core", "@opentui/solid", "solid-js", "@opencode/plugin"]) {
+    assertExactCoordinated(name)
+    assert.equal(manifest.peerDependencies?.[name], undefined,
+      `${name} must not be a peer`)
+    assert.equal(manifest.peerDependenciesMeta?.[name], undefined,
+      `${name} must not linger in peerDependenciesMeta (the optional-peer fiction)`)
+    assert.equal(manifest.optionalDependencies?.[name], undefined,
+      `${name} must not be optional`)
+  }
+  assert.equal(manifest.dependencies?.["@opentui/core"], manifest.dependencies?.["@opentui/solid"],
+    "@opentui/core and @opentui/solid must stay a matching pair")
+})
+
+test("DEP-1 overrides are declared and honored by the reviewed lockfile", () => {
+  // Overrides clean this repo's own installs (dev/CI/Dependabot). npm
+  // honors overrides from the install root only, so consumer installs of
+  // the packed tarball resolve pinned upstream parents instead — the packed
+  // verifier locks that residual warning surface.
+  assert.equal(manifest.overrides?.rimraf, "^6.1.0",
+    "rimraf override forces the glob-11+ line (gaxios@7.1.3 pins rimraf ^5 with glob 10)")
+  assert.equal(manifest.overrides?.["@opentelemetry/sdk-trace-base"], "2.12.1")
+  assert.equal(manifest.overrides?.["@opentelemetry/sdk-trace-node"], "2.12.1")
+  assert.equal(manifest.overrides?.["babel-plugin-module-resolver"]?.glob, "^13.0.0",
+    "nested glob override keeps babel-plugin-module-resolver off the deprecated glob 9 line")
+  for (const dep of ["@opentelemetry/sdk-trace-base", "@opentelemetry/sdk-trace-node"]) {
+    assert.equal(lock.packages?.[`node_modules/${dep}`]?.version, manifest.overrides?.[dep],
+      `lockfile honors the ${dep} override pin`)
+  }
+  assert.ok(semverMajor(String(lock.packages?.["node_modules/rimraf"]?.version ?? "0")) >= 6,
+    `lockfile rimraf is v6+ (got ${lock.packages?.["node_modules/rimraf"]?.version})`)
+  // No deprecated glob major (<12) may survive anywhere in the reviewed tree.
+  for (const [path, entry] of Object.entries(lock.packages ?? {})) {
+    if (/(^|\/)node_modules\/glob$/.test(path)) {
+      assert.ok(semverMajor(String((entry as { version?: string }).version ?? "0")) >= 12,
+        `lockfile ${path} keeps a supported glob major (got ${(entry as { version?: string }).version})`)
+    }
+  }
 })
 
 test("every bare runtime import in shipped code is a production dependency", () => {
@@ -247,12 +268,13 @@ test("every bare runtime import in shipped code is a production dependency", () 
   }
 
   // The gate must not be vacuous: the TUI graph really is imported by the
-  // shipped source, and the Ink stack is really a dependency.
+  // shipped source, and the deleted stack is really gone.
   for (const dependency of ["@opentui/core", "solid-js", "@opencode/plugin", "ws"]) {
     assert.ok(imports.has(dependency), `shipped source imports ${dependency}`)
   }
-  for (const dependency of ["@opentui/solid", "ink", "react"]) {
-    assert.equal(typeof manifest.dependencies[dependency], "string", `${dependency} ships as a hard dependency`)
+  assert.equal(typeof manifest.dependencies["@opentui/solid"], "string", "@opentui/solid ships as a hard dependency")
+  for (const gone of ["ink", "react", "react-dom", "react-reconciler", "@inkjs/ui", "yoga-layout"]) {
+    assert.ok(!imports.has(gone), `shipped source no longer imports ${gone} (UX-1)`)
   }
   assert.ok(!imports.has("ink-testing-library"), "test-only helpers never leak into shipped code")
   assert.ok(!imports.has("typescript"), "the TypeScript compiler is not a runtime import")
@@ -293,7 +315,7 @@ test("installer startup with injected mocks never touches a real executable", as
     "dry-run must not run the bridge installer")
 })
 
-test("plain fallback runs without Ink/React and emits no ANSI when color is off", async () => {
+test("plain fallback runs without any TUI framework and emits no ANSI when color is off", async () => {
   const lines: string[] = []
   const log = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line) }
   const presentation = createPlainPresentation(log, {
@@ -336,11 +358,17 @@ test("verify-package.mjs preserves its isolated, no-publish consumer gate", () =
     "npm pack",
     "--ignore-scripts",
     "--omit=dev",
+    "--prefer-offline",
     "--prefix",
+    "RUNNER_TEMP",
+    "npm_config_cache",
     "NODE_PATH",
     "rmSync",
     "installed-cli",
     "consumer-gate",
+    "KNOWN_DEPRECATED",
+    "KNOWN_EBADENGINE",
+    "no Ink shell",
     "tui-smoke",
     "provision-smoke",
   ]) {
@@ -348,6 +376,7 @@ test("verify-package.mjs preserves its isolated, no-publish consumer gate", () =
   }
   assert.doesNotMatch(source, /\bnpm\s+publish\b/, "verify-package never publishes")
   assert.doesNotMatch(source, /\snpm\s+-g\s/, "verify-package never writes global npm state")
+  assert.doesNotMatch(source, /compiledInk/, "the deleted Ink shell has no verifier leftovers")
   for (const marker of ["-SkipApply", "-SpicetifyPath", "TEST_SPICETIFY_CONFIG"]) {
     assert.ok(source.includes(marker), `provisioning smoke stays isolated via "${marker}"`)
   }

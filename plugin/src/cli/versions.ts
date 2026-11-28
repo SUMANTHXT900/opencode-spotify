@@ -308,19 +308,13 @@ export interface DependencyReport {
 
 /**
  * Runtime dependencies that can be inspected safely (files only, never
- * executed). The Ink stack is included because a missing renderer shows up as
- * a TUI failure, not an installer failure. The scoped name is assembled so
- * core CLI modules stay free of a static UI dependency reference (A03).
+ * executed). Mirrors the exact runtime `dependencies` in package.json: a
+ * missing manifest entry reports "unknown", never a false missing report.
  */
-const INK_UI_PACKAGE = ["@inkjs", "ui"].join("/")
-
 export const DIAGNOSTIC_DEPENDENCIES = [
-  INK_UI_PACKAGE,
   "@opencode/plugin",
   "@opentui/core",
   "@opentui/solid",
-  "ink",
-  "react",
   "solid-js",
   "ws",
 ] as const

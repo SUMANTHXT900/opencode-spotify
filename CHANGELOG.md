@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.6.1 — 2026-11-28
+
+### Seamless Classic Text Menu CLI
+
+- Removed Ink/React/Yoga dependencies completely (cutting consumer package
+  count from 416 to 217 and halving install time); replaced the dashboard
+  with a sequential classic numbered menu.
+- Unified plugin + bridge wording as one product (`OpenCode Spotify`) with a
+  single crisp CLI header.
+- Removed redundant `[y/N]` prompts across Install/Update/Repair: the pinned
+  installer, execution plan, and `spicetify apply` all run automatically
+  (confirmation kept only for destructive Uninstall; `--dry-run`,
+  `--no-marketplace`, and the new `--no-apply` flag still work).
+- Added a structured final report (status, versions, paths, Marketplace,
+  apply, duration, Next Steps) to Install/Update/Repair.
+
+### Clean-Slate & Uninstall Reliability
+
+- Auto-initializes `%APPDATA%\spicetify` after a fresh official Spicetify
+  installation, with full unwrapped error reporting on first-run failures.
+- Allows Complete Removal cleanly when Spotify is still stock/unpatched
+  (no owned backup required for the restore-verification gate).
+
+### OpenCode 2.4.2 & Zero-Rate-Limit Resolution
+
+- Fixed cold `opencode plugin list` (stable neutral working directory) and
+  plural `plugins` config-key detection.
+- Spicetify and Marketplace latest-release checks now resolve
+  `github.com/.../releases/latest` redirect-first (HEAD, GET fallback),
+  eliminating unauthenticated `api.github.com` 403 rate limits; the resolved
+  tag is reused within a run.
+- Fixed SemVer beta update precedence (`0.6.0` no longer advertises
+  `0.6.0-beta.4`) and fixed default Marketplace installation ordering
+  (Marketplace installs before `spicetify apply`).
+
+### CI/CD & Release Pipeline
+
+- Removed the redundant post-publish npm CDN polling step in `release.yml`.
+- Added 4-tier path/OS routing (`paths-ignore` +
+  `classify-changes.mjs`), release-tag CI deduplication
+  (`git tag --points-at HEAD`), faster Defender-aligned
+  `verify-package.mjs` installs, and grouped weekly Dependabot updates.
+
 ## 0.6.0 — 2026-11-27
 
 First stable release (`latest` dist-tag). Install with `npx opencode-spotify setup`.

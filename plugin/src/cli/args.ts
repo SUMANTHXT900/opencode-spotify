@@ -62,6 +62,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       case "--non-interactive": options.nonInteractive = true; break
       case "--plain": case "--no-ink": options.plain = true; break
       case "--apply": options.apply = true; break
+      case "--no-apply": options.noApply = true; break
       case "--allow-spicetify-upgrade": options.allowSpicetifyUpgrade = true; break
       case "--accept-older-winget": options.acceptOlderWinget = true; break
       case "--remove-credentials": options.removeCredentials = true; break
@@ -102,9 +103,9 @@ Commands:
   setup       Install, or maintain an existing installation (default)
   status      Read-only installation summary
   update      Check for and apply compatible updates
-  repair      Repair missing or damaged owned files and registration
+  repair      Repair a missing or damaged installation and its registration
   doctor      Read-only diagnostics with actionable guidance
-  uninstall   Remove the global registration and owned bridge files
+  uninstall   Remove OpenCode Spotify (registration and integration files)
 
 Options:
   --dry-run                 Show the plan without changing anything
@@ -112,8 +113,9 @@ Options:
   --json                    Machine-readable output where supported
   --no-color                Disable ANSI color
   --offline                 Do not query npm or GitHub
-  --spicetify <mode>        ask (default), auto, manual, or skip
-  --apply                   Run spicetify apply after bridge preparation (confirm separately)
+  --spicetify <mode>        ask (default, auto-runs pinned installer), auto, manual, or skip
+  --apply                   Legacy opt-in; apply now runs automatically (use --no-apply to skip)
+  --no-apply                Skip the automatic spicetify apply (bridge stays prepared but not applied)
   --allow-spicetify-upgrade Permit a combined Spicetify CLI update
   --no-marketplace          Skip the default Spicetify Marketplace installation
   --remove-credentials      Separately confirmed credential removal on uninstall

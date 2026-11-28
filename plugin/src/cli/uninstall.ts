@@ -678,6 +678,23 @@ function withInstalledSizes(
   return { ...snapshot, files, ok: files.every((file) => file.exists) }
 }
 
+/**
+ * ISS-2: a stock, never-patched Spotify install has no extracted mod dirs
+ * (Apps\xpui, Apps\login). When the snapshot cannot be taken or carries no
+ * mod-dir probes, the answer is "not stock" (fail closed: the caller keeps
+ * blocking a patched install that is missing its backup).
+ */
+export function isStockSpotifySnapshot(snapshot: SpotifyAppSnapshot): boolean {
+  try {
+    if (!snapshot || !snapshot.appsDir) return false
+    const mods = snapshot.modDirs ?? []
+    if (!mods.length) return false
+    return mods.every((dir) => !dir.exists)
+  } catch {
+    return false
+  }
+}
+
 export type ManagerRemovalStatus = "removed" | "unverified" | "failed" | "unsupported"
 
 export interface ManagerRemovalResult {
@@ -881,6 +898,7 @@ function completeScope(
   layout: SpicetifyLayout,
   backup: BackupAssessment,
   spicetifyPresent: boolean,
+  stockUnpatched = false,
 ): UninstallScope {
   const info = ctx.detection.spicetify
   const plan = spicetifyDeletionPlan(ctx, layout, backup)
@@ -1030,7 +1048,11 @@ function completeScope(
     )
   } else if (backup.state === "missing") {
     scope.warnings.push(
-      "UNKNOWN restore state: no Spicetify backup was found. Spotify must NOT be assumed unmodified. Complete removal will remove only OpenCode Spotify's registration, bridge and credentials; all Spicetify-owned files including config and backups are preserved.",
+      "UNKNOWN restore state: no Spicetify backup was found. Spotify must NOT be assumed unmodified. Complete removal will remove only OpenCode Spotify's registration, integration and credentials; all Spicetify-owned files including config and backups are preserved.",
+    )
+  } else if (stockUnpatched) {
+    scope.warnings.push(
+      `No valid Spicetify backup was found (backup is ${backup.state}), but Spotify appears stock (never patched by Spicetify); skipping \`spicetify restore\` and removing only OpenCode Spotify state. Spicetify config and backups are preserved.`,
     )
   } else {
     scope.warnings.push(
@@ -1101,7 +1123,7 @@ function assertBridgeUninstallResult(result: CommandResult): void {
   const cancelled = cancellationFromResult(
     result,
     "remove-bridge",
-    "The owned bridge removal was stopped by cancellation after it had started; the bridge may be partially removed, so verify it before retrying.",
+    "The Spotify integration removal was stopped by cancellation after it had started; the integration may be partially removed, so verify it before retrying.",
   )
   if (cancelled) throw cancelled
   if (result.code !== 0) throw new Error(sanitizeDetail(result.error ?? "Bridge uninstall failed"))
@@ -1486,7 +1508,7 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
   const hints = new Map<string, UninstallComponentStatus>()
   const labels = {
     "global-registration": { label: "Global OpenCode plugin registration" },
-    "bridge-extension": { label: "Owned Spicetify bridge extension" },
+    "bridge-extension": { label: "Spotify integration extension" },
     "bridge-credentials": { label: "Bridge credentials and pinned Origin" },
   }
 
@@ -1516,7 +1538,7 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
       tracked.push({
         step: {
           id: "remove-bridge",
-          description: "Remove the owned bridge extension and its Spicetify registration (credentials and backups kept)",
+          description: "Remove the Spotify integration and its Spicetify registration (setup and backups kept)",
           mutates: true,
           interrupt: "boundary",
           run: async () => {
@@ -1530,7 +1552,7 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
         },
         component: {
           id: "bridge-extension",
-          label: "Owned Spicetify bridge extension",
+          label: "Spotify integration extension",
           target: detection.bridge.extensionPath ?? BRIDGE_FILE,
           status: "skipped",
         },
@@ -1539,7 +1561,7 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
       tracked.push({
         step: {
           id: "remove-bridge-file",
-          description: "Delete the owned bridge extension file (Spicetify is unavailable; no registration edit is possible)",
+          description: "Delete the Spotify integration file (Spicetify is unavailable; no registration edit is possible)",
           mutates: true,
           interrupt: "boundary",
           run: async () => {
@@ -1548,13 +1570,13 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
         },
         component: {
           id: "bridge-extension",
-          label: "Owned Spicetify bridge extension",
+          label: "Spotify integration extension",
           target: detection.bridge.extensionPath,
           status: "skipped",
         },
       })
     } else {
-      residuals.set("bridge-extension", "Spicetify was not detected, so the owned extension could not be located safely.")
+      residuals.set("bridge-extension", "Spicetify was not detected, so the integration file could not be located safely.")
     }
   }
 
@@ -1565,7 +1587,7 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
       return 0
     }
     outcome = await runTrackedPlan(ctx, "Uninstall plan", tracked.map((item) => item.step), {
-      question: "Remove OpenCode Spotify's registration and owned bridge files?",
+      question: "Remove OpenCode Spotify (registration and Spotify integration)?",
       defaultYes: false,
     })
     if (outcome.status === "confirmation-required") return 2
@@ -1603,7 +1625,7 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
     if (!credentialsPresent) {
       credentialStatus = "absent"
     } else if (ctx.options.dryRun) {
-      ui.dryRun("Delete the owned bridge credential directory (signing secret and pinned Origin)")
+      ui.dryRun("Delete the OpenCode Spotify credential directory (signing secret and pinned Origin)")
       return 0
     } else {
       let approved = ctx.options.nonInteractive && ctx.options.yes
@@ -1620,7 +1642,7 @@ async function runPluginOnly(ctx: OperationContext, deps: Required<UninstallDeps
       if (approved) {
         const removal = await runTrackedPlan(ctx, "Credential removal", [{
           id: "remove-credentials",
-          description: "Delete the owned bridge credential directory",
+          description: "Delete the OpenCode Spotify credential directory",
           mutates: true,
           interrupt: "boundary",
           run: async () => {
@@ -1772,6 +1794,7 @@ async function runComplete(
   deps: Required<UninstallDeps>,
   diagnosticScope: UninstallScope,
   backup: BackupAssessment,
+  stockUnpatched = false,
 ): Promise<number> {
   const { ui } = ctx
   const detection = effectiveDetection(ctx)
@@ -1793,7 +1816,7 @@ async function runComplete(
       target: detection.opencode.plugin.spec ?? "opencode-spotify",
     },
     "bridge-extension": {
-      label: "Owned Spicetify bridge extension",
+      label: "Spotify integration extension",
       target: detection.bridge.extensionPath ?? BRIDGE_FILE,
     },
     "bridge-credentials": {
@@ -1899,7 +1922,7 @@ async function runComplete(
     if (info.available) {
       track({
         id: "remove-bridge",
-        description: "Remove the owned bridge extension and its Spicetify registration",
+        description: "Remove the Spotify integration and its Spicetify registration",
         mutates: true,
         interrupt: "boundary",
         run: async () => {
@@ -1918,7 +1941,7 @@ async function runComplete(
     } else if (detection.bridge.extensionPath) {
       track({
         id: "remove-bridge-file",
-        description: "Delete the owned bridge extension file (Spicetify is unavailable, so no registration edit is possible)",
+        description: "Delete the Spotify integration file (Spicetify is unavailable, so no registration edit is possible)",
         mutates: true,
         interrupt: "boundary",
         run: async () => {
@@ -1930,7 +1953,7 @@ async function runComplete(
         target: detection.bridge.extensionPath,
       })
     } else {
-      residuals.set("bridge-extension", "Spicetify was not detected, so the owned extension could not be located safely.")
+      residuals.set("bridge-extension", "Spicetify was not detected, so the integration file could not be located safely.")
     }
   }
 
@@ -1938,7 +1961,7 @@ async function runComplete(
   if (detection.bridge.configExists) {
     track({
       id: "remove-credentials",
-      description: "Delete the owned bridge credentials and pinned Origin (irreversible)",
+      description: "Delete the OpenCode Spotify credentials and pinned Origin (irreversible)",
       mutates: true,
       interrupt: "boundary",
       run: async () => {
@@ -2156,6 +2179,10 @@ async function runComplete(
     notes.push(
       "No Spicetify backup was found: the Spotify restore state is UNKNOWN, not 'unmodified'. Spicetify program/config/Marketplace/themes/extensions/backups were preserved. Restore Spotify manually, then rerun complete removal.",
     )
+  } else if (stockUnpatched) {
+    notes.push(
+      `No valid Spicetify backup was found (backup is ${backup.state}), but Spotify appears stock (never patched), so no restore was needed. Spicetify config and backups were preserved.`,
+    )
   } else {
     notes.push(
       `Spicetify backup is ${backup.state}: ${backup.problems.join(" ") || "unvalidated"}. Spicetify config and backups were preserved.`,
@@ -2254,10 +2281,32 @@ export async function runUninstall(ctx: OperationContext, deps: UninstallDeps = 
 
   const backup = await assessBackup(ctx.runtime, layout, resolved, detection.spicetify)
 
+  // ISS-2: a stock, never-patched Spotify install has no backup because none
+  // was ever needed (setup failed before `spicetify backup`/`apply`). Skip
+  // `spicetify restore` and complete cleanly; a patched install missing its
+  // backup still blocks below. An active bridge registration proves Spicetify
+  // applied at some point, so it always counts as patched even when the
+  // extracted mod dirs happen to be absent. Only a never-registered bridge
+  // with absent mod dirs is stock.
+  let stockUnpatched = false
   if (spicetifyPresent && (backup.state === "incomplete" || backup.state === "unknown") && !ctx.options.dryRun) {
-    ui.error(`Complete removal is blocked: the Spicetify backup is ${backup.state} (${backup.problems.join(" ") || "could not be validated"}). Nothing was deleted; Spicetify config and backups were kept.`)
-    ui.bullet("Restore Spotify manually with Spicetify's backup, verify xpui.spa and login.spa, then rerun complete removal. Spotify itself is never removed.")
-    return 1
+    const bridgeActive =
+      detection.bridge.installed ||
+      detection.bridge.extensionExists ||
+      detection.spicetify.bridgeRegistered
+    if (!bridgeActive) {
+      try {
+        stockUnpatched = isStockSpotifySnapshot(resolved.captureApps(ctx.runtime, detection.spicetify))
+      } catch {
+        stockUnpatched = false
+      }
+    }
+    if (!stockUnpatched) {
+      ui.error(`Complete removal is blocked: the Spicetify backup is ${backup.state} (${backup.problems.join(" ") || "could not be validated"}). Nothing was deleted; Spicetify config and backups were kept.`)
+      ui.bullet("Restore Spotify manually with Spicetify's backup, verify xpui.spa and login.spa, then rerun complete removal. Spotify itself is never removed.")
+      return 1
+    }
+    ui.warn("No valid Spicetify backup was found, but Spotify appears stock (never patched by Spicetify); skipping `spicetify restore` and completing the uninstall cleanly.")
   }
 
   // Complete removal: show the exact scope and require the typed phrase.
@@ -2267,22 +2316,23 @@ export async function runUninstall(ctx: OperationContext, deps: UninstallDeps = 
     layout,
     backup,
     spicetifyPresent,
+    stockUnpatched,
   )
   if (ctx.options.dryRun) {
     renderUninstallScope(ui, scope)
-    return runComplete(ctx, resolved, scope, backup)
+    return runComplete(ctx, resolved, scope, backup, stockUnpatched)
   }
   if (ctx.options.nonInteractive) {
     // Echo the exact deletion and preservation lists before executing, for
     // both the --complete flag and the env-var authorization path.
     renderUninstallScope(ui, scope)
     ui.kv("Authorization", completeAuthorization)
-    return runComplete(ctx, resolved, scope, backup)
+    return runComplete(ctx, resolved, scope, backup, stockUnpatched)
   }
 
   for (;;) {
     const consent = await confirmCompleteRemoval(ctx.prompt, ui, scope)
-    if (consent === "confirmed") return runComplete(ctx, resolved, scope, backup)
+    if (consent === "confirmed") return runComplete(ctx, resolved, scope, backup, stockUnpatched)
     if (consent === "back") {
       const selected = await selectUninstallMode(ctx.prompt)
       if (selected === "plugin-only") return runPluginOnly(ctx, resolved)

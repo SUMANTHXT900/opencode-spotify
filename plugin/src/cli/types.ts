@@ -52,8 +52,10 @@ export interface CliOptions {
   plain?: boolean
   /** Spicetify handling for a missing CLI. `ask` is the interactive default. */
   spicetify: "ask" | "auto" | "manual" | "skip"
-  /** Run `spicetify apply` after preparing the bridge (separate authorization). */
+  /** Run `spicetify apply` after preparing the bridge (legacy opt-in; auto-apply is now the default). */
   apply: boolean
+  /** Skip the automatic `spicetify apply` (default is auto-apply unless --no-apply). */
+  noApply?: boolean
   /** Explicitly allow upgrading the Spicetify CLI when both updates are chosen. */
   allowSpicetifyUpgrade: boolean
   /** Noninteractive: explicitly accept the older Winget package when it lags upstream. */

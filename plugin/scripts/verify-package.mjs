@@ -7,14 +7,27 @@
  * staging tree, `npm pack` once (no publish), install the tarball into a
  * fresh isolated prefix, and run the installed CLI payload there.
  *
- * Resolution/caching note (steering change, Nov 2026): a scratch experiment on
- * the identical existing tarball showed warm default 25.62/23.67s vs warm
- * prefer-offline 26.37/23.70s, and a single cold sample 54.83s vs 46.98s
- * (uncertain, resolution ~7-8s warm, unpack ~13-17s). The offline delta is
- * within noise, so this verifier keeps npm's NORMAL cache
- * revalidation/resolution default — no permanent --prefer-offline flag. The
- * install stays fresh (empty prefix per run) and isolated, with numeric npm
- * timing recorded per stage. No new verifier option was added for this.
+ * Resolution/caching note (v0.6.1, OPT-1 Part B): the isolated consumer
+ * `npm install` passes --prefer-offline --no-audit --no-fund. Both the
+ * scratch root and (on CI) npm_config_cache live under $env:RUNNER_TEMP when
+ * set, so the existing Defender exclusion ($env:GITHUB_WORKSPACE,
+ * $env:RUNNER_TEMP) covers the entire reify:unpack phase; locally they fall
+ * back to os.tmpdir() and npm's default cache. Removing Ink/React (UX-1)
+ * shrank the consumer tree, compounding the unpack saving.
+ *
+ * Dependency-warning contract (v0.6.1, DEP-1): npm honors `overrides` ONLY
+ * from the install root, so the packed tarball's own overrides clean this
+ * repo's installs (dev/CI/Dependabot) but CANNOT clean a consumer's install.
+ * The consumer-install gate therefore locks the warning SURFACE: only the
+ * documented known-upstream set below may appear (each entry carries its
+ * pin-chain proof); any new deprecation or EBADENGINE warning fails closed.
+ * Known set: EBADENGINE @opentui/core@0.9.0 (kept as an exact hard runtime
+ * dep — anti-beta.2-regression proof in the consumer-gate comment; the TUI
+ * executes under the host Bun >=1.3.14 which satisfies engines, so the
+ * install succeeds and Node-CLI execution is unaffected) plus deprecated
+ * glob@9.3.5 / glob@10.5.0 / @opentelemetry/sdk-trace-{base,node}@2.8.0 /
+ * node-domexception@1.0.0 (pinned upstream parents, no SemVer-safe fix —
+ * see DEP-1 notes in the install stage).
  *
  * Safety properties (also enforced by CI):
  * - Never references the registry package name: the tarball is addressed by
@@ -127,18 +140,9 @@ function coreSemver(version) {
   return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
 }
 
-function tildeBase(range) {
-  return typeof range === "string" && range.startsWith("~") ? range.slice(1) : range;
-}
 function isExactSemver(version) {
   return typeof version === "string" && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version);
 }
-function isTildeOrExactPolicy(range) {
-  // Bounded tilde-patch policy: `~X.Y.Z` or exact `X.Y.Z` (exact tolerated in
-  // the current tree during iteration). Anything wider (^, >=, *) is rejected.
-  return typeof range === "string" && /^(~)?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(range);
-}
-
 /** Compare full semver triples (major, minor, patch); prereleases ignored. */
 function compareTriple(left, right) {
   const parse = (value) => String(value).split(/[.+-]/).slice(0, 3).map((part) => Number.parseInt(part, 10) || 0);
@@ -305,8 +309,14 @@ function main() {
   const compat = JSON.parse(readFileSync(join(pluginRoot, "compat.json"), "utf8"));
 
   // Single scratch root for build/stage/install/probe; retained artifacts live
-  // outside it in --keep-dir and survive cleanup.
-  const scratchRoot = mkdtempSync(join(tmpdir(), "spotify-verify-"));
+  // outside it in --keep-dir and survive cleanup. On CI the scratch root
+  // lives under $env:RUNNER_TEMP so the Defender exclusion covers the whole
+  // reify:unpack phase (OPT-1 Part B); locally it falls back to os.tmpdir().
+  const runnerTemp = typeof process.env.RUNNER_TEMP === "string" && process.env.RUNNER_TEMP.length > 0
+    ? process.env.RUNNER_TEMP
+    : null;
+  const scratchBase = runnerTemp ?? tmpdir();
+  const scratchRoot = mkdtempSync(join(scratchBase, "spotify-verify-"));
   const stageDir = join(scratchRoot, "stage");
   const stageDist = join(stageDir, "dist");
   const packOutDir = join(scratchRoot, "pack-out");
@@ -435,8 +445,7 @@ function main() {
         "src/rpc.ts",
         "dist/cli/main.js",
         "dist/cli/args.js",
-        "dist/cli/ui/ink.js",
-        "dist/cli/ui/ink-view.js",
+        "dist/cli/ui-mode.js",
         "dist/cli/cancel.js",
         "dist/cli/children.js",
         "dist/cli/lock.js",
@@ -445,7 +454,8 @@ function main() {
         "dist/cli/spicetify-official.js",
         "dist/cli/state.js",
         "dist/cli/progress.js",
-        "dist/cli/ui-mode.js",
+        "dist/cli/ui/menu.js",
+        "dist/cli/ui/format.js",
         "dist/scripts/provision.js",
         "dist/src/services/credentials.js",
         "compat.json",
@@ -455,6 +465,9 @@ function main() {
       ]) {
         check(has(required), `tarball includes ${required}`);
       }
+      // UX-1: the Ink shell is gone from the packed tree entirely.
+      check(!names.some((name) => /(^|\/)ink[^/]*\.js$/.test(name) || name === "dist/cli/ui/ink.js" || name === "dist/cli/ui/ink-view.js"),
+        "tarball ships no Ink shell or Ink view (UX-1: zero TUI framework)");
 
       // Exact generated-sensitive names only. Broad substrings are banned here:
       // e.g. /credential/i would false-positive on the legitimate source file
@@ -514,11 +527,6 @@ function main() {
       const binSource = tarFile(`package/${binTargetNow}`);
       check(typeof binSource === "string" && binSource.startsWith("#!/usr/bin/env node"),
         "packed bin entry has a node shebang");
-      const compiledInk = tarFile("package/dist/cli/ui/ink.js") ?? "";
-      check(compiledInk.includes('["in", "k"].join') && compiledInk.includes('["re", "act"].join'),
-        "compiled Ink shell ships and keeps ink/react runtime-resolved");
-      check(compiledInk.includes('["@inkjs", "ui"].join'),
-        "compiled Ink shell loads @inkjs/ui through a dynamic specifier");
       const compiledMain = tarFile("package/dist/cli/main.js") ?? "";
       check(compiledMain.includes("./setup.js") && !compiledMain.includes("./setup.ts"),
         "compiled CLI imports emitted .js modules (no node_modules type stripping)");
@@ -530,11 +538,13 @@ function main() {
 
       // Transferred from cli-packaging.test.ts (deduped there): every emitted
       // JS file is plain JS with no TypeScript specifiers, and the listed
-      // emitted modules are present and nonempty — including ui/ink-view.js.
+      // emitted modules are present and nonempty. Post-Ink (UX-1) there is no
+      // ui/ink.js or ui/ink-view.js; the classic menu ships ui/menu.js and
+      // ui/format.js instead.
       const emittedNames = names.filter((n) => n.startsWith("dist/") && n.endsWith(".js"));
       check(emittedNames.length > 15, `emitted compiled tree is complete (${emittedNames.length} js files)`);
       for (const required of [
-        "dist/cli/main.js", "dist/cli/args.js", "dist/cli/ui/ink.js", "dist/cli/ui/ink-view.js",
+        "dist/cli/main.js", "dist/cli/args.js", "dist/cli/ui/menu.js", "dist/cli/ui/format.js",
         "dist/cli/ui-mode.js", "dist/cli/cancel.js", "dist/cli/children.js", "dist/cli/lock.js",
         "dist/cli/marketplace.js",
         "dist/cli/spicetify-release.js", "dist/cli/spicetify-official.js", "dist/cli/state.js",
@@ -553,9 +563,20 @@ function main() {
         tsOffenders.length === 0
           ? "all emitted JS is free of .ts/.tsx specifiers"
           : `emitted JS keeps TypeScript specifiers: ${tsOffenders.slice(0, 5).join(", ")} (${tsOffenders.length} total)`);
-      check(!/from\s+["'](?:ink|react)["']/.test(compiledInk) &&
-        !/require\(\s*["'](?:ink|react)["']\s*\)/.test(compiledInk),
-        "no eager Ink/React import in the compiled shell (plain fallback stays loadable)");
+      // Zero static Ink/React specifiers anywhere in the emitted tree (the
+      // old ui/ink.ts dynamic `["in","k"].join("")` shell is deleted; the
+      // versions.ts diagnostic name list keeps only split string literals,
+      // which this pattern deliberately does not match).
+      const inkSpecifier = /(?:from\s+|import\s*\(\s*|require\s*\(\s*)["'](?:ink|react|react-dom|react-reconciler|@inkjs\/ui|yoga-layout)["']/;
+      const inkOffenders = [];
+      for (const name of emittedNames) {
+        const text = tarFile(`package/${name}`) ?? "";
+        if (inkSpecifier.test(text)) inkOffenders.push(name);
+      }
+      check(inkOffenders.length === 0,
+        inkOffenders.length === 0
+          ? "no static Ink/React specifier in the emitted tree (plain fallback stays loadable)"
+          : `emitted JS keeps Ink/React specifiers: ${inkOffenders.slice(0, 5).join(", ")} (${inkOffenders.length} total)`);
 
       const packedExports = packedManifest.exports ?? {};
       for (const [key, value] of Object.entries(packedExports)) {
@@ -579,13 +600,14 @@ function main() {
           ? "packed bridge carries no unexpected 64-hex values"
           : `packed bridge carries ${foreignHex} unexpected 64-hex value(s); inspect the unprovisioned template privately`);
 
-      // Runtime dependency policy: exact hard deps for the server/TUI core,
-      // bounded tilde-patch for the Ink stack (exact tolerated during
-      // iteration), ^8 retained for ws. Declaration equality packed==checkout
-      // holds for the exact set; the tilde set asserts manifest format plus
-      // reviewed-lock consistency (WP-C removed the duplicate
-      // INK_DEPENDENCIES/INK_UI_DEPENDENCIES from ink.ts; ranges belong in
-      // the manifest, so there is nothing left to equate declarations with).
+      // Runtime dependency policy (v0.6.1, UX-1 + DEP-1): the Ink/React stack is
+      // gone from every manifest section; the coordinated host-coupled set
+      // stays exact hard runtime deps (beta.2's optional-peer failure + the
+      // OpenCode 2.4.2 host evidence in the consumer-gate comment forbid
+      // peers); ^8 retained for ws. Targeted overrides clean this repo's own
+      // installs (npm honors overrides from the install root only, so the
+      // packed overrides cannot clean a consumer tree — the consumer-install
+      // gate below asserts the locked warning surface instead).
       const checkoutLockEarly = JSON.parse(readFileSync(join(pluginRoot, "package-lock.json"), "utf8"));
       for (const dep of ["@opentui/core", "@opentui/solid", "solid-js", "@opencode/plugin"]) {
         check(typeof packedManifest.dependencies?.[dep] === "string",
@@ -603,36 +625,35 @@ function main() {
       }
       check(packedManifest.dependencies?.["@opentui/core"] === packedManifest.dependencies?.["@opentui/solid"],
         `core/solid pins match (${packedManifest.dependencies?.["@opentui/core"]} vs ${packedManifest.dependencies?.["@opentui/solid"]})`);
-      for (const dep of ["ink", "react", "@inkjs/ui"]) {
-        check(typeof packedManifest.dependencies?.[dep] === "string",
-          `packed dependencies include ${dep} (got ${packedManifest.dependencies?.[dep] ?? "missing"})`);
+      for (const dep of ["ink", "react", "react-dom", "react-reconciler", "@inkjs/ui",
+        "yoga-layout", "ink-testing-library", "@types/react"]) {
+        check(packedManifest.dependencies?.[dep] === undefined,
+          `packed tree has no ${dep} runtime dependency`);
+        check(packedManifest.devDependencies?.[dep] === undefined,
+          `packed tree has no ${dep} dev dependency`);
         check(packedManifest.peerDependencies?.[dep] === undefined,
-          `packed tree does not peer ${dep} (got ${packedManifest.peerDependencies?.[dep] ?? "absent"})`);
+          `packed tree does not peer ${dep}`);
         check(packedManifest.peerDependenciesMeta?.[dep] === undefined,
           `packed tree has no optional-peer fiction for ${dep}`);
         check(packedManifest.optionalDependencies?.[dep] === undefined,
           `packed tree does not make ${dep} optional`);
-        // Policy satisfaction (not byte equality): the packed pin's base must
-        // equal the checkout range's base, so a prebuilt tarball packed while
-        // the tree carried exact pins still satisfies a migrated `~` checkout
-        // (and vice versa during iteration).
-        check(tildeBase(packedManifest.dependencies?.[dep]) === tildeBase(manifest.dependencies?.[dep]),
-          `packed ${dep} satisfies checkout policy (${packedManifest.dependencies?.[dep]} vs ${manifest.dependencies?.[dep]})`);
-        check(isTildeOrExactPolicy(manifest.dependencies?.[dep]),
-          `checkout ${dep} follows the tilde-patch policy (got ${manifest.dependencies?.[dep]})`);
-        // Reviewed-lock consistency (no hard-coded versions): same major.minor
-        // as the lock resolution, lock patch at or above the manifest floor.
-        const locked = checkoutLockEarly.packages?.[`node_modules/${dep}`]?.version;
-        check(typeof locked === "string" && locked.length > 0,
-          `checkout ${dep} has a reviewed lockfile resolution (got ${locked ?? "missing"})`);
-        if (typeof locked === "string") {
-          const floor = coreSemver(manifest.dependencies?.[dep]);
-          const resolved = coreSemver(locked);
-          check(floor.major === resolved.major && floor.minor === resolved.minor,
-            `checkout ${dep} stays within its minor under ~ policy (${manifest.dependencies?.[dep]} vs lock ${locked})`);
-          check(resolved.patch >= floor.patch,
-            `checkout ${dep} lock patch is not below the manifest floor (${manifest.dependencies?.[dep]} vs lock ${locked})`);
-        }
+      }
+      check(JSON.stringify(packedManifest.overrides ?? null) === JSON.stringify(manifest.overrides ?? null),
+        "packed overrides match checkout (rimraf/otel/bpmr-glob policy ships with the tarball)");
+      // Reviewed-lock consistency (no hard-coded versions): the checkout
+      // lockfile honors the overrides — no deprecated glob major (<12),
+      // rimraf is v6+, and the otel deep pins sit at the override pins.
+      const lockGlobPkgs = Object.entries(checkoutLockEarly.packages ?? {})
+        .filter(([path]) => /(^|\/)node_modules\/glob$/.test(path));
+      for (const [path, entry] of lockGlobPkgs) {
+        check(coreSemver(String(entry.version)).major >= 12,
+          `checkout ${path} keeps a supported glob major (got ${entry.version})`);
+      }
+      check(coreSemver(String(checkoutLockEarly.packages?.["node_modules/rimraf"]?.version ?? "0")).major >= 6,
+        `checkout rimraf is v6+ (got ${checkoutLockEarly.packages?.["node_modules/rimraf"]?.version ?? "missing"})`);
+      for (const dep of ["@opentelemetry/sdk-trace-base", "@opentelemetry/sdk-trace-node"]) {
+        check(checkoutLockEarly.packages?.[`node_modules/${dep}`]?.version === manifest.overrides?.[dep],
+          `checkout ${dep} honors the override pin (${checkoutLockEarly.packages?.[`node_modules/${dep}`]?.version} vs ${manifest.overrides?.[dep]})`);
       }
       check(packedManifest.dependencies?.ws === manifest.dependencies?.ws && /^\^8\./.test(packedManifest.dependencies?.ws ?? ""),
         `ws stays ^8 (${packedManifest.dependencies?.ws} vs ${manifest.dependencies?.ws})`);
@@ -646,16 +667,31 @@ function main() {
     if (failures.length) throw new Error("archive validation failed; consumer install was not attempted");
 
     timed("install", () => {
-      // Fresh isolated consumer install with npm's normal cache
-      // revalidation/resolution default (see header note on --prefer-offline).
+      // Fresh isolated consumer install (OPT-1 Part B): --prefer-offline
+      // --no-audit --no-fund, with npm_config_cache under $env:RUNNER_TEMP on
+      // CI so the Defender exclusion covers the whole reify:unpack phase.
       // npm pack + isolated --prefix install consumer gate (no publish).
       note("verify-package: installing tarball into an isolated prefix");
+      const installEnv = { ...process.env, npm_config_update_notifier: "false" };
+      if (runnerTemp) {
+        const npmCacheDir = join(runnerTemp, "npm-cache");
+        mkdirSync(npmCacheDir, { recursive: true });
+        installEnv.npm_config_cache = npmCacheDir;
+        note(`  install cache under RUNNER_TEMP: ${npmCacheDir}`);
+      } else {
+        note("  install cache: npm default (no RUNNER_TEMP locally)");
+      }
+      let combined = "";
       try {
-        runNpm(["install", "--prefix", installPrefix, "--ignore-scripts", "--timing",
-          "--omit=dev", "--no-audit", "--no-fund", "--logs-dir", installLogs, installTarballPath], {
-          cwd: installPrefix, timeout: 240_000,
-          env: { ...process.env, npm_config_update_notifier: "false" },
+        const proc = spawnSync(process.execPath, [NPM_CLI, "install", "--prefix", installPrefix,
+          "--ignore-scripts", "--timing", "--omit=dev", "--no-audit", "--no-fund",
+          "--prefer-offline", "--logs-dir", installLogs, installTarballPath], {
+          cwd: installPrefix, encoding: "utf8", timeout: 240_000,
+          windowsHide: true, shell: false, env: installEnv,
         });
+        combined = `${proc.stdout ?? ""}\n${proc.stderr ?? ""}`;
+        check((proc.status ?? 1) === 0, `isolated consumer install exits 0 (got ${proc.status ?? "signal/timeout"})`);
+        if ((proc.status ?? 1) !== 0) throw new Error(`isolated consumer install failed (exit ${proc.status ?? "unknown"})`);
       } finally {
         // npm debug logs and timing metadata can include paths and settings.
         // Keep only known numeric timers and delete the original files.
@@ -672,6 +708,35 @@ function main() {
         }
         for (const [key, ms] of Object.entries(npmTimings)) note(`  npm ${key}: ${ms}ms`);
       }
+      // DEP-1 consumer-install warning contract: only the documented
+      // known-upstream set may appear (pin-chain proof per entry — verified
+      // against the real registry on 2026-11-28; npm honors overrides from
+      // the install root only, so packed overrides cannot clean these).
+      // Any NEW deprecation or EBADENGINE warning fails the gate closed.
+      const KNOWN_DEPRECATED = new Set([
+        "glob@9.3.5", // babel-plugin-module-resolver@5.0.2 (exact in @opentui/solid@0.9.0) ranges glob ^9.3.3; glob 9 line deprecated
+        "glob@10.5.0", // rimraf@5.0.10 (gaxios@7.1.3 exact <- gcp-metadata@8.1.4 <- google-auth-library@10.5.0 <- @opencode/ai@2.3.0); gaxios never imports rimraf at runtime
+        "@opentelemetry/sdk-trace-base@2.8.0", // @opentelemetry/exporter-trace-otlp-http@0.219.0 pins exact (our own tree rides 2.12.1 via overrides)
+        "@opentelemetry/sdk-trace-node@2.8.0", // same exporter pin (our own tree rides 2.12.1 via overrides)
+        "node-domexception@1.0.0", // fetch-blob <- node-fetch <- gaxios; every published version is deprecated, no replacement exists
+      ]);
+      const KNOWN_EBADENGINE = new Set([
+        "@opentui/core@0.9.0", // exact hard runtime dep (anti-beta.2-regression); host Bun >=1.3.14 satisfies engines, install succeeds
+      ]);
+      const depWarned = [...combined.matchAll(/npm warn deprecated (\S+?):\s/g)].map((m) => m[1]);
+      const unknownDep = depWarned.filter((spec) => !KNOWN_DEPRECATED.has(spec));
+      check(unknownDep.length === 0,
+        unknownDep.length === 0
+          ? `no new deprecation warnings (known upstream set only: ${[...new Set(depWarned)].join(", ") || "none"})`
+          : `new deprecation warnings: ${sanitizeMessage(unknownDep.slice(0, 4).join("; "))} (${unknownDep.length} total)`);
+      const ebadEngines = [...combined.matchAll(/package:\s*'([^']+)'/g)].map((m) => m[1]);
+      const unknownEbad = ebadEngines.filter((spec) => !KNOWN_EBADENGINE.has(spec));
+      check(unknownEbad.length === 0,
+        unknownEbad.length === 0
+          ? `no unexpected EBADENGINE (known: ${[...new Set(ebadEngines)].join(", ") || "none"})`
+          : `unexpected EBADENGINE: ${sanitizeMessage(unknownEbad.slice(0, 4).join("; "))}`);
+      const warnCount = combined.split(/\r?\n/).filter((line) => line.includes("npm warn")).length;
+      note(`  install warnings: ${warnCount} total; EBADENGINE: [${[...new Set(ebadEngines)].join(", ") || "none"}]; deprecated: [${[...new Set(depWarned)].join(", ") || "none"}]`);
     });
 
     const binTarget = manifest.bin?.["opencode-spotify"]?.replace(/^\.\//, "");
@@ -721,17 +786,29 @@ function main() {
       // via a mock is forbidden as proof: resolution must succeed from the
       // installed tree itself.
       note("verify-package: consumer-TUI gate (isolated prefix, no dev node_modules)");
-      note("  note: @opentui/core declares engines node>=26.4.0, so npm prints an EBADENGINE warning on Node 22/24 (engine-strict defaults false; the install succeeds). The TUI executes under the host Bun, so this is install-metadata friction only.");
+      note("  host contract (verified against OpenCode 2.4.2 on 2026-11-28): the host does NOT inject " +
+        "@opentui/*, solid-js or @opencode/plugin into plugin module scope — the host-installed consumer tree " +
+        "resolves all four from the plugin's own node_modules (exact pins 0.9.0/0.9.0/1.9.19/2.3.0), and the host's " +
+        "own OpenTUI in the Bun cache is 0.9.9 (unpinned, unusable as a substitute). The packed tree must therefore " +
+        "stay fully self-contained (beta.2's optional peers skipped consumer installs and killed the TUI). " +
+        "EBADENGINE for @opentui/core on Node 22/24 is install-metadata friction only (engine-strict defaults " +
+        "false; the TUI executes under the host Bun >=1.3.14 which satisfies engines).");
       const installedModules = join(installPrefix, "node_modules");
       const hasInstalled = (name) => existsSync(join(installedModules, ...name.split("/"))) ||
         existsSync(join(installedPkgDir, "node_modules", ...name.split("/")));
-      for (const dep of ["ink", "react", "@inkjs/ui", "@opentui/core", "@opentui/solid", "solid-js", "ws", "@opencode/plugin"]) {
+      for (const dep of ["@opentui/core", "@opentui/solid", "solid-js", "ws", "@opencode/plugin"]) {
         check(hasInstalled(dep), `consumer install (--omit=dev) carries runtime dependency ${dep}`);
       }
-      // typescript is a legitimate transitive of @opentui/core -> bun-ffi-structs.
-      for (const dep of ["ink-testing-library", "@types/react"]) {
-        check(!hasInstalled(dep), `consumer install (--omit=dev) excludes dev-only ${dep}`);
+      // The Ink/React stack must be gone from the installed tree entirely
+      // (UX-1); the old dev-only helpers stay excluded via --omit=dev.
+      for (const dep of ["ink", "react", "react-dom", "react-reconciler", "@inkjs/ui",
+        "yoga-layout", "ink-testing-library", "@types/react"]) {
+        check(!hasInstalled(dep), `consumer install (--omit=dev) carries no ${dep}`);
       }
+      // The classic menu ships no Ink shell at all (UX-1).
+      check(!existsSync(join(installedPkgDir, "dist", "cli", "ui", "ink.js")) &&
+        !existsSync(join(installedPkgDir, "dist", "cli", "ui", "ink-view.js")),
+        "installed tree ships no Ink shell (classic text menu only)");
       const consumerIso = isolatedProbeEnv(probeCwd, "consumer");
       const consumerEnv = consumerIso.env;
       delete consumerEnv.NODE_PATH;
@@ -739,11 +816,7 @@ function main() {
         cwd: probeCwd, encoding: "utf8", timeout: 180_000, windowsHide: true, env: consumerEnv, ...options,
       });
 
-      // Installed Ink shell never statically imports ink; plain fallback works.
-      const installedInkSource = readFileSync(join(installedPkgDir, "dist", "cli", "ui", "ink.js"), "utf8");
-      check(/\["in",\s*"k"\]\.join/.test(installedInkSource) &&
-        !/from\s+["']ink["']/.test(installedInkSource),
-        "installed Ink shell never statically imports ink (plain fallback stays loadable)");
+      // Installed classic menu never loads a TUI framework; plain fallback works.
       try {
         const plainProbe = [
           `const mode = await import(process.argv[1]);`,

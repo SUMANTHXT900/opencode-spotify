@@ -141,7 +141,7 @@ function setupContext(
   return { ctx, ui, prompt, hooks, report }
 }
 
-test("official install succeeds through the wizard with a single approval and no fabricated percentages", async () => {
+test("official install succeeds seamlessly with zero prompts and no fabricated percentages", async () => {
   const runtime = officialRuntime()
   const { ctx, ui, prompt, hooks, report } = setupContext(runtime, { verbose: true })
   const captures: Capture[] = []
@@ -159,9 +159,9 @@ test("official install succeeds through the wizard with a single approval and no
   assert.ok(!text.includes(RETIRED_TARGET), `retired hardcoded target leaked:\n${text}`)
   assert.doesNotMatch(text, /\b\d{1,3}\s*%/, `fabricated percentage leaked:\n${text}`)
 
-  // Exactly one consent: the wizard approval. The installer adapter is
+  // Seamless auto-approve: zero sub-menu, zero [y/N]. The installer adapter is
   // pre-approved and never asks again.
-  assert.equal(prompt.asked.filter((line) => /Run the pinned official installer/i.test(line)).length, 1)
+  assert.equal(prompt.asked.filter((line) => /Run the pinned official installer/i.test(line)).length, 0)
   assert.equal(captures.length, 1)
   const options = captures[0]!.options!
   assert.equal(options.cancel, ctx.cancel)
@@ -177,18 +177,24 @@ test("official install succeeds through the wizard with a single approval and no
   assert.equal(ctx.detection.spicetify.available, true)
 })
 
-test("noninteractive official install requires confirmation and runSetup exits 2", async () => {
+test("noninteractive official install auto-runs seamlessly and runSetup exits 0", async () => {
   const runtime = officialRuntime()
   const { ctx, ui } = setupContext(runtime, { spicetify: "auto", nonInteractive: true, yes: true })
-  const deps = fakeInstaller(runtime, [], { error: "must not run" })
-  assert.equal(await ensureSpicetify(ctx, deps), "confirmation-required")
-  assert.match(ui.lines.join("\n"), /Explicit approval is required/i)
-  assert.equal(runtime.state.spicetify.available, false)
+  const captures: Capture[] = []
+  const deps = fakeInstaller(runtime, captures, { installedVersion: TEST_LATEST, stdout: "installed" })
+  assert.equal(await ensureSpicetify(ctx, deps), "ready", ui.lines.join("\n"))
+  assert.equal(captures.length, 1)
+  assert.equal(runtime.state.spicetify.available, true)
 
   const setupRuntime = officialRuntime()
   const setup = setupContext(setupRuntime, { spicetify: "auto", nonInteractive: true, yes: true })
-  assert.equal(await runSetup(setup.ctx, fakeInstaller(setupRuntime, [], { error: "must not run" })), 2)
-  assert.equal(setupRuntime.state.spicetify.available, false)
+  const setupCaptures: Capture[] = []
+  assert.equal(
+    await runSetup(setup.ctx, fakeInstaller(setupRuntime, setupCaptures, { installedVersion: TEST_LATEST })),
+    0,
+  )
+  assert.equal(setupCaptures.length, 1)
+  assert.equal(setupRuntime.state.spicetify.available, true)
 })
 
 test("an installer failure is reported honestly with manual fallback, without success", async () => {
@@ -208,16 +214,17 @@ test("an installer failure is reported honestly with manual fallback, without su
   assert.equal(runtime.state.spicetify.available, false)
 })
 
-test("declining the single approval installs nothing", async () => {
+test("seamless auto-approve ignores decline confirms and installs", async () => {
   const runtime = officialRuntime()
-  const { ctx, ui, hooks } = setupContext(runtime, { confirms: [false] })
+  const { ctx, ui, prompt, hooks } = setupContext(runtime, { confirms: [false] })
   const captures: Capture[] = []
   const deps = fakeInstaller(runtime, captures, { installedVersion: TEST_LATEST })
-  assert.equal(await ensureSpicetify(ctx, deps), "declined")
-  assert.match(ui.lines.join("\n"), /Approval was not given|Canceled/i)
-  assert.equal(captures.length, 0)
+  assert.equal(await ensureSpicetify(ctx, deps), "ready", ui.lines.join("\n"))
+  // The decline confirm is never consumed: there is no approval prompt.
+  assert.equal(prompt.asked.filter((line) => /Run the pinned official installer/i.test(line)).length, 0)
+  assert.equal(captures.length, 1)
   assert.deepEqual(hooks, [])
-  assert.equal(runtime.state.spicetify.available, false)
+  assert.equal(runtime.state.spicetify.available, true)
 })
 
 test("installer failure or timeout never claims success", async () => {
@@ -363,25 +370,32 @@ test("preflight refuses elevated, constrained, and too-old PowerShell before app
   }
 })
 
-test("noninteractive ask and skip fail closed without installing", async () => {
+test("noninteractive ask auto-runs while skip still declines without installing", async () => {
   const askRuntime = officialRuntime()
   const ask = setupContext(askRuntime, { spicetify: "ask", nonInteractive: true })
-  assert.equal(await ensureSpicetify(ask.ctx, fakeInstaller(askRuntime, [])), "failed")
+  const askCaptures: Capture[] = []
+  assert.equal(
+    await ensureSpicetify(ask.ctx, fakeInstaller(askRuntime, askCaptures, { installedVersion: TEST_LATEST })),
+    "ready",
+    ask.ui.lines.join("\n"),
+  )
   const askText = ask.ui.lines.join("\n")
-  assert.match(askText, /--spicetify=auto/)
-  assert.match(askText, /--spicetify=manual/)
-  assert.match(askText, /--spicetify=skip/)
-  assert.deepEqual(askRuntime.calls, [])
+  assert.doesNotMatch(askText, /--spicetify=auto/)
+  assert.doesNotMatch(askText, /Explicit approval is required/i)
+  assert.equal(askCaptures.length, 1)
+  assert.equal(askRuntime.state.spicetify.available, true)
 
   const skipRuntime = officialRuntime()
   const skip = setupContext(skipRuntime, { spicetify: "skip", nonInteractive: true })
-  assert.equal(await ensureSpicetify(skip.ctx, fakeInstaller(skipRuntime, [])), "declined")
+  const skipCaptures: Capture[] = []
+  assert.equal(await ensureSpicetify(skip.ctx, fakeInstaller(skipRuntime, skipCaptures)), "declined")
+  assert.equal(skipCaptures.length, 0)
   assert.deepEqual(skipRuntime.calls, [])
 })
 
-test("interactive ask uses the wizard and routes manual without installing", async () => {
+test("explicit manual mode shows instructions and waits for a recheck", async () => {
   const runtime = officialRuntime()
-  const { ctx, ui, prompt } = setupContext(runtime, { spicetify: "ask", choices: ["manual", "recheck"] })
+  const { ctx, ui, prompt } = setupContext(runtime, { spicetify: "manual", choices: ["recheck"] })
   const baseChoose = prompt.choose.bind(prompt)
   prompt.choose = async (question, choices, defaultIndex) => {
     if (/Still waiting for Spicetify/i.test(question)) {
@@ -393,19 +407,19 @@ test("interactive ask uses the wizard and routes manual without installing", asy
   const captures: Capture[] = []
   assert.equal(await ensureSpicetify(ctx, fakeInstaller(runtime, captures)), "ready")
   const text = ui.lines.join("\n")
-  assert.match(text, /How do you want to install Spicetify|Spicetify installation/i)
+  assert.match(text, /Install Spicetify manually/i)
   assert.match(text, /spicetify\.app/)
   assert.equal(captures.length, 0)
 })
 
-test("interactive ask selection can cancel without installing", async () => {
+test("explicit skip declines without installing or prompting", async () => {
   const runtime = officialRuntime()
-  const { ctx, ui, prompt } = setupContext(runtime, { spicetify: "ask", choices: ["cancel"] })
+  const { ctx, ui, prompt } = setupContext(runtime, { spicetify: "skip" })
   const captures: Capture[] = []
   assert.equal(await ensureSpicetify(ctx, fakeInstaller(runtime, captures)), "declined")
   assert.match(ui.lines.join("\n"), /without installing Spicetify or changing anything/i)
   assert.equal(captures.length, 0)
-  assert.deepEqual(prompt.asked, ["How do you want to install Spicetify?"])
+  assert.deepEqual(prompt.asked, [])
 })
 
 test("cancellation returns cancelled and runSetup exits 130 without starting anything", async () => {
@@ -460,29 +474,32 @@ test("a real installer failure is not masked by a concurrent cancellation reques
   assert.equal(await runSetup(setup.ctx, setupDeps), 1)
 })
 
-test("confirmation-required is never turned into 130 by a concurrent cancellation", async () => {
+test("cancellation during install is never turned into 2 (maps to cancelled/130)", async () => {
   const runtime = officialRuntime()
   const token = createCancelToken()
-  const { ctx, ui } = setupContext(runtime, { nonInteractive: true, yes: true }, token)
+  const { ctx, ui } = setupContext(runtime, { nonInteractive: true, yes: true, verbose: true }, token)
   const section = ui.section.bind(ui)
   ui.section = (title: string) => {
     section(title)
     if (/Official Spicetify installer \(pinned\)/i.test(title)) token.request("sigint")
   }
-  const deps = fakeInstaller(runtime, [], { error: "must not run" })
-  assert.equal(await ensureSpicetify(ctx, deps), "confirmation-required", ui.lines.join("\n"))
+  const deps = fakeInstaller(runtime, [], { installedVersion: TEST_LATEST, error: "must not run" })
+  assert.equal(await ensureSpicetify(ctx, deps), "cancelled", ui.lines.join("\n"))
   assert.ok(token.requested)
 
   const setupRuntime = officialRuntime()
   setupRuntime.state.opencode.listVersion = null
   const setupToken = createCancelToken()
-  const setup = setupContext(setupRuntime, { nonInteractive: true, yes: true }, setupToken)
+  const setup = setupContext(setupRuntime, { nonInteractive: true, yes: true, verbose: true }, setupToken)
   const setupSection = setup.ui.section.bind(setup.ui)
   setup.ui.section = (title: string) => {
     setupSection(title)
     if (/Official Spicetify installer \(pinned\)/i.test(title)) setupToken.request("sigint")
   }
-  assert.equal(await runSetup(setup.ctx, fakeInstaller(setupRuntime, [], { error: "must not run" })), 2)
+  assert.equal(
+    await runSetup(setup.ctx, fakeInstaller(setupRuntime, [], { installedVersion: TEST_LATEST, error: "must not run" })),
+    130,
+  )
 })
 
 // ---------------------------------------------------------------------------
@@ -698,7 +715,7 @@ test("digest verification is claimed only for reviewed x64 releases", () => {
   assert.ok(arm64.nots.some((line) => /x64-only/.test(line)))
 })
 
-test("material installer warnings reach the single approval screen with --verbose", async () => {
+test("material installer warnings reach the verbose explanation screen with --verbose", async () => {
   const runtime = officialRuntime()
   const { ctx, ui, prompt } = setupContext(runtime, { verbose: true })
   const captures: Capture[] = []
@@ -717,21 +734,27 @@ test("material installer warnings reach the single approval screen with --verbos
   // A missing Spicetify means no existing-install prompt is possible: the
   // warning is scoped to detected installs (see the pin unit test below).
   assert.ok(!text.includes(EXISTING_INSTALL_PROMPT_WARNING), `unexpected existing-install warning:\n${text}`)
-  // Single consent is preserved.
-  assert.equal(prompt.asked.filter((line) => /Run the pinned official installer/i.test(line)).length, 1)
+  // Seamless auto-approve: zero prompts (verbose still renders the explanation).
+  assert.equal(prompt.asked.filter((line) => /Run the pinned official installer/i.test(line)).length, 0)
+  assert.deepEqual(prompt.asked, [])
   assert.equal(captures.length, 1)
 })
 
-test("the default approval screen is crisp; the full wall needs --verbose", async () => {
+test("the seamless default run is crisp; the full wall needs --verbose", async () => {
   const runtime = officialRuntime()
-  const { ctx, ui } = setupContext(runtime)
-  const deps = fakeInstaller(runtime, [], { installedVersion: TEST_LATEST })
+  const { ctx, ui, prompt } = setupContext(runtime)
+  const captures: Capture[] = []
+  const deps = fakeInstaller(runtime, captures, { installedVersion: TEST_LATEST })
   assert.equal(await ensureSpicetify(ctx, deps), "ready", ui.lines.join("\n"))
   const text = ui.lines.join("\n")
-  assert.match(text, /Run with --verbose to see all \d+ non-effects\./)
-  assert.match(text, /Marketplace/i, "the core effect stays visible")
+  // Crisp default: no explanation wall, no plan preview, zero prompts.
+  assert.match(text, /Installation result/)
+  assert.match(text, /Spicetify .* detected\./)
   assert.ok(!text.includes("permanently delete `%USERPROFILE%\\spicetify-cli`"), `full wall leaked:\n${text}`)
   assert.ok(!text.includes("%TEMP%\\spicetify.zip"), `full wall leaked:\n${text}`)
+  assert.ok(!text.includes("Run with --verbose"), `verbose hint leaked:\n${text}`)
+  assert.equal(prompt.asked.filter((line) => /Run the pinned official installer/i.test(line)).length, 0)
+  assert.equal(captures.length, 1)
 })
 
 // ---------------------------------------------------------------------------
@@ -899,6 +922,34 @@ test("fresh setup applies when Marketplace is newly installed even with a curren
   assert.equal(applied, true, "newly installed Marketplace triggers spicetify apply")
 })
 
+test("fresh clean-slate setup runs Marketplace install before spicetify apply", async () => {
+  const runtime = fakeRuntime()
+  runtime.state.opencode.listVersion = null
+  runtime.state.bridge.installed = false
+  runtime.state.bridge.extensionCurrent = false
+  runtime.state.spicetify.registered = false
+  const order: string[] = []
+  const ui = fakeUi()
+  const ctx = context(runtime, ui, fakePrompt(), { command: "setup", yes: true })
+  ctx.detection = fakeDetection(runtime)
+  const baseRun = runtime.run.bind(runtime)
+  runtime.run = (async (file: string, args: string[], options?: unknown) => {
+    if (file.includes("spicetify") && args.join(" ") === "apply") order.push("apply")
+    return baseRun(file, args, options as never)
+  }) as typeof runtime.run
+  const deps: EnsureSpicetifyDeps = {
+    inspectMarketplace: async () => ({ installed: false, registered: false }),
+    installMarketplace: async () => {
+      order.push("marketplace")
+      return { status: "installed" as const }
+    },
+  }
+  assert.equal(await runSetup(ctx, deps), 0, ui.lines.join("\n"))
+  assert.deepEqual(order, ["marketplace", "apply"], "Marketplace must install before spicetify apply on fresh setup")
+  assert.ok(ui.lines.some((line) => /Spicetify Marketplace installed/.test(line)), "Marketplace [OK] line printed")
+  assert.ok(ui.lines.some((line) => /Final report|Installed and applied|Duration/.test(line)), "detailed final report printed")
+})
+
 test("fresh setup skips apply when Marketplace is already present and the bridge is current", async () => {
   const runtime = fakeRuntime()
   runtime.state.opencode.listVersion = null
@@ -912,4 +963,44 @@ test("fresh setup skips apply when Marketplace is already present and the bridge
   assert.equal(await runSetup(ctx, deps), 0, ui.lines.join("\n"))
   const applied = runtime.calls.some((call) => call.file.includes("spicetify") && call.args.join(" ") === "apply")
   assert.equal(applied, false, "no apply when nothing was prepared")
+})
+
+test("a later-step failure refreshes detection so the summary never reports a stale unregistered plugin", async () => {
+  const runtime = fakeRuntime()
+  runtime.state.opencode.listVersion = null
+  runtime.state.bridge.installed = false
+  runtime.state.bridge.extensionCurrent = false
+  runtime.state.spicetify.registered = false
+  // The bridge install fails, but the global plugin add succeeds first.
+  const realRun = runtime.run.bind(runtime)
+  runtime.run = (async (file: string, args: string[], options?: unknown) => {
+    if (file.toLowerCase().includes("pwsh") && args.join(" ").includes("install-extension.ps1")) {
+      return { code: 3, stdout: "bridge stdout", stderr: "bridge blew up" }
+    }
+    return realRun(file, args, options as never)
+  }) as typeof runtime.run
+  const ui = fakeUi()
+  const report = fakeReport()
+  const ctx = context(runtime, ui, fakePrompt({ confirms: [true] }), { command: "setup", yes: false }, undefined, report)
+  ctx.detection = fakeDetection(runtime)
+  const deps: EnsureSpicetifyDeps = {
+    inspectMarketplace: async () => ({ installed: true, registered: true }),
+    installMarketplace: async () => { throw new Error("must not install when already present") },
+  }
+  assert.equal(await runSetup(ctx, deps), 1, ui.lines.join("\n"))
+  // The add succeeded, so refreshed detection reports the plugin as
+  // registered even though the later bridge step failed.
+  assert.equal(ctx.detection.opencode.plugin.registered, true)
+  assert.equal(ctx.detection.opencode.plugin.version, "0.6.0")
+  assert.match(ui.lines.join("\n"), /registered; a later step failed/)
+  // The bridge failure halts with its full unwrapped detail (exit code,
+  // complete streams, path, hint) — printed by the step itself, since the
+  // plan runner only repeats a truncated summary.
+  assert.match(ui.lines.join("\n"), /exit code: 3/)
+  assert.match(ui.lines.join("\n"), /bridge blew up/)
+  assert.match(ui.lines.join("\n"), /bridge stdout/)
+  assert.match(ui.lines.join("\n"), /recovery:/)
+  // The plan runner still reports the failed step.
+  const failed = report.events.find((event) => event.type === "step" && event.status === "failed")
+  assert.ok(failed && failed.type === "step", "the bridge step failure is reported")
 })

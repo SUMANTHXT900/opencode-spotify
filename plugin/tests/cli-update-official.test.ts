@@ -233,7 +233,7 @@ test("stable installs stay on stable while a newer beta is only reported", async
   assert.match(ui.lines.join("\n"), /beta 0\.7\.0-beta\.1 published/)
 })
 
-test("beta.2 recovery re-provisions the owned bridge with reused credentials", async () => {
+test("beta.2 recovery re-provisions the integration with kept setup", async () => {
   const runtime = fakeRuntime()
   runtime.state.opencode.listVersion = "0.6.0-beta.2"
   const ui = fakeUi()
@@ -248,7 +248,7 @@ test("beta.2 recovery re-provisions the owned bridge with reused credentials", a
   assert.ok(!calls.some((command) => command.includes("plugin add")), "no reinstall when already current")
 })
 
-test("invalid credentials are regenerated (install) instead of reused", async () => {
+test("invalid setup is regenerated (install) instead of kept", async () => {
   const runtime = fakeRuntime()
   runtime.state.opencode.listVersion = "0.5.7"
   runtime.state.bridge.credentialValid = false
@@ -262,7 +262,7 @@ test("invalid credentials are regenerated (install) instead of reused", async ()
   assert.equal(await runUpdate(ctx), 0, ui.lines.join("\n"))
   const calls = commands(runtime)
   assert.ok(calls.some((command) => command.includes("install-extension.ps1") && command.includes("-Install")))
-  assert.match(ui.lines.join("\n"), /credentials regenerated/i)
+  assert.match(ui.lines.join("\n"), /missing\/invalid setup regenerated/i)
 })
 
 test("installerUpdateTarget selects max(registry, installer) without downgrading channels", () => {
@@ -339,17 +339,26 @@ test("update renders the plan exactly once and uses the shared dry-run wording",
   assert.equal(runtime.calls.length, 0)
 })
 
-test("continue-without-changes cancels an interactive update with no calls", async () => {
+test("seamless auto-selection runs without prompts (stale cancel choice ignored)", async () => {
   const runtime = fakeRuntime()
   runtime.state.opencode.listVersion = "0.5.7"
   const prompt = scriptedPrompt({ choices: ["cancel"] })
-  const ctx = context(runtime, fakeUi(), prompt, { command: "update" })
+  const ui = fakeUi()
+  const ctx = context(runtime, ui, prompt, { command: "update", marketplace: false })
   ctx.detection = fakeDetection(runtime)
   ctx.versions.plugin.latest = "0.6.0-beta.1"
   ctx.versions.spicetify.latest = "2.47.0"
 
-  assert.equal(await runUpdate(ctx), 130)
-  assert.equal(runtime.calls.length, 0)
+  // Seamless: no selection sub-menu, so a stale "cancel" choice is ignored
+  // and the outdated plugin still updates with zero prompts. Mock the
+  // Spicetify upgrade to avoid network in unit tests.
+  const deps = {
+    ...marketplacePresent(),
+    upgradeSpicetify: fakeOfficialUpgrade(runtime, "2.47.0"),
+  }
+  assert.equal(await runUpdate(ctx, "auto", deps), 0, ui.lines.join("\n"))
+  assert.deepEqual(prompt.asked, [], "seamless update never prompts for selection")
+  assert.ok(runtime.calls.length > 0)
 })
 
 // ---------------------------------------------------------------------------
@@ -365,7 +374,7 @@ function wingetRuntime(installed = "2.46.0") {
   return runtime
 }
 
-test("Spicetify-only update asks for plan consent, then always offers apply", async () => {
+test("Spicetify-only update auto-runs with zero prompts and always applies", async () => {
   const runtime = wingetRuntime()
   const prompt = scriptedPrompt({ confirms: [true, true] })
   const ui = fakeUi()
@@ -395,13 +404,11 @@ test("Spicetify-only update asks for plan consent, then always offers apply", as
     },
   }
   assert.equal(await runUpdate(ctx, "spicetify", deps), 0, ui.lines.join("\n"))
-  // One consent for the upgrade plan, plus the separate apply offer: the
-  // upgrade always ends with an apply prompt even when the bridge is healthy.
-  assert.equal(prompt.asked.length, 2, prompt.asked.join("\n"))
-  assert.match(prompt.asked[0] ?? "", /Apply this plan\?/)
-  assert.match(prompt.asked[1] ?? "", /Apply Spicetify changes now\?/)
+  // Seamless: zero "Apply this plan?" and zero "Apply Spicetify changes now?"
+  // prompts. The upgrade always ends with an auto-apply even when the bridge is healthy.
+  assert.deepEqual(prompt.asked, [], `seamless update never prompts, got: ${prompt.asked.join("\n")}`)
   const text = ui.lines.join("\n")
-  assert.match(text, /Spicetify upgrade plan/)
+  assert.match(text, /Spicetify update/)
   assert.match(text, /official installer/i)
   assert.match(text, /migrate/i)
   assert.ok(!commands(runtime).some((command) => command.startsWith("C:\\winget.exe upgrade")), "no manager upgrade")
@@ -615,7 +622,9 @@ test("repair repairs a stale bridge without reinstalling the plugin", async () =
   const calls = commands(runtime)
   assert.ok(calls.some((command) => command.includes("install-extension.ps1") && command.includes("-Repair")))
   assert.ok(!calls.some((command) => command.includes("plugin add")))
-  assert.ok(!calls.some((command) => /backup|restore/.test(command)), "never resets Spotify mods")
+  // Seamless auto-apply may create a backup first when needed; it never runs restore/upgrade.
+  assert.ok(!calls.some((command) => /restore|upgrade/.test(command)), "never resets Spotify mods via restore/upgrade")
+  assert.ok(calls.some((command) => command.endsWith("spicetify.exe apply")), "seamless repair auto-applies")
 })
 
 test("repair reports missing Spicetify instead of installing it", async () => {

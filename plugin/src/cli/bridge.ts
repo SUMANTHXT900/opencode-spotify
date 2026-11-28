@@ -5,6 +5,7 @@ import { lstatSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { BRIDGE_PROTOCOL } from "./compat.ts";
 import { packageRoot, OPERATION_TIMEOUTS } from "./runtime.ts";
+import { fullStepFailure } from "./spicetify-official.ts";
 import { spicetifyBackupCandidates, inspectBackupStateDetailed } from "./spicetify.ts";
 import type { BridgeInfo, CommandResult, Runtime, SpicetifyInfo } from "./types.ts";
 
@@ -209,7 +210,26 @@ export async function bridgeOperation(
   if (opts.spicetifyPath) {
     args.push("-SpicetifyPath", opts.spicetifyPath);
   }
-  return runtime.run(pwsh, args, { timeoutMs: OPERATION_TIMEOUTS.bridge });
+  // ISS-1: never swallow the failure behind a generic label. The full
+  // unwrapped error (message + exit code + complete stdout/stderr + failing
+  // file path + recovery hint) is attached so callers halt with it verbatim.
+  const result = await runtime.run(pwsh, args, { timeoutMs: OPERATION_TIMEOUTS.bridge });
+  if (result.cancelled) return result;
+  if (result.code !== 0) {
+    return {
+      ...result,
+      error: fullStepFailure({
+        step: `Bridge ${operation} failed`,
+        file: pwsh,
+        args,
+        result,
+        hint: operation === "uninstall"
+          ? "Re-run uninstall; if Spicetify is missing, remove opencode-spotify-bridge.js from the Extensions directory manually, then run `spicetify apply`."
+          : "Run `npx opencode-spotify doctor` for diagnostics, then re-run setup or repair.",
+      }),
+    };
+  }
+  return result;
 }
 
 /**
@@ -255,7 +275,13 @@ export async function applyBridge(runtime: Runtime, opts: ApplyBridgeOptions): P
         code: backup.code,
         stdout: backup.stdout ?? "",
         stderr: backup.stderr ?? "",
-        error: `Spicetify backup failed before apply: ${backup.error ?? backup.stderr.split(/\r?\n/).find((line) => line.trim()) ?? "unknown error"}`,
+        error: fullStepFailure({
+          step: "Spicetify backup failed before apply",
+          file: exe,
+          args: ["backup"],
+          result: backup,
+          hint: "Run `spicetify backup` manually, then re-run setup or repair.",
+        }),
         ...(backup.timedOut ? { timedOut: true as const } : {}),
       };
     }
@@ -283,7 +309,13 @@ export async function applyBridge(runtime: Runtime, opts: ApplyBridgeOptions): P
       code: first.code,
       stdout: first.stdout ?? "",
       stderr: first.stderr ?? "",
-      error: `${first.error ?? "spicetify apply failed"} (automatic backup also failed: ${backup.error ?? "unknown error"})`,
+      error: fullStepFailure({
+        step: `Spicetify apply reported a missing backup and the automatic backup also failed (apply exit ${first.code})`,
+        file: exe,
+        args: ["backup"],
+        result: backup,
+        hint: "Run `spicetify backup` manually, then re-run setup or repair.",
+      }),
       ...(backup.timedOut || first.timedOut ? { timedOut: true as const } : {}),
       ...(typeof (backup.durationMs ?? first.durationMs) === "number" ? { durationMs: (backup.durationMs ?? first.durationMs) as number } : {}),
     };

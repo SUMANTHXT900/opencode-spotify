@@ -1,37 +1,19 @@
 version: 2
-# Scheduled version updates are PAUSED until the stable V0.6.0 release.
-# open-pull-requests-limit: 0 disables version-update PRs only; Dependabot
-# security updates use a separate fixed limit and are unaffected, and
-# Dependabot alerts keep reporting. Re-enable after stable by restoring a
-# non-zero limit (weekly cadence below) following reviewed QA.
-#
-# Coherent groups are declared now so re-enabling is a one-line limit flip:
-# - renderer: @opentui/* + solid-js stay in lockstep (exact transitive/native pair)
-# - installer-ui: ink/react/@inkjs/ui + types float on patches only (bounded ~ policy)
-# Both groups cover minor+patch only; major updates stay ungrouped and
-# reviewable as separate controlled PRs. Production pins stay exact/tilde per
-# the manifest policy; no version upgrade ships from this file.
+# Weekly grouped updates (v0.6.1, DEP-1): npm updates land as a single grouped
+# PR per ecosystem (minor+patch only — majors stay ungrouped and reviewable
+# as separate controlled PRs). Production pins stay exact/tilde per the
+# manifest policy; no version upgrade ships from this file. The single
+# npm group stops the noisy duplicate glob/minimatch runs in the Actions tab.
 updates:
   - package-ecosystem: npm
     directory: /plugin
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     groups:
-      renderer:
+      npm-deps:
         patterns:
-          - "@opentui*"
-          - "solid-js"
-        update-types:
-          - "minor"
-          - "patch"
-      installer-ui:
-        patterns:
-          - "ink"
-          - "react"
-          - "@inkjs*"
-          - "@types/react"
-          - "ink-testing-library"
+          - "*"
         update-types:
           - "minor"
           - "patch"
@@ -39,7 +21,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    open-pull-requests-limit: 0
+    open-pull-requests-limit: 5
     groups:
       actions:
         patterns:

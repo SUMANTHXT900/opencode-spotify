@@ -94,7 +94,7 @@ export const UNINSTALL_MENU_CHOICES: readonly UninstallMenuChoice[] = [
   {
     label: "Remove OpenCode Spotify only",
     value: "plugin-only",
-    hint: "Remove the global registration and owned bridge. Keep credentials, pinned Origin and backups for a reinstall.",
+    hint: "Remove the global registration and Spotify integration. Keep credentials, pinned Origin and backups for a reinstall.",
   },
   {
     label: "Complete permanent removal",
@@ -222,7 +222,7 @@ export function buildUninstallScope(mode: UninstallMode, inventory: UninstallInv
   if (inventory.bridge.installed) {
     deletions.push({
       id: "bridge-extension",
-      label: "Owned Spicetify bridge extension",
+      label: "Spotify integration extension",
       target: inventory.bridge.extensionPath ?? "opencode-spotify-bridge.js (path not resolved)",
     })
     if (!inventory.bridge.extensionPath) {
@@ -380,7 +380,7 @@ export function buildUninstallScope(mode: UninstallMode, inventory: UninstallInv
     title: mode === "complete" ? "Complete permanent removal" : "Remove OpenCode Spotify only",
     summary: mode === "complete"
       ? "Remove every component OpenCode Spotify owns, including the signing secret and pinned Origin. This cannot be undone."
-      : "Remove only the global registration and the owned bridge. Credentials, pinned Origin and backups stay on disk.",
+      : "Remove only the global registration and the Spotify integration. Credentials, pinned Origin and backups stay on disk.",
     deletions,
     preservations,
     manualChecks,
@@ -595,7 +595,7 @@ export function renderUninstallResult(ui: Ui, result: UninstallResult): void {
     ui.success(
       result.mode === "complete"
         ? "Complete removal finished: no OpenCode Spotify components remain on this machine."
-        : "OpenCode Spotify registration and owned bridge were removed.",
+        : "OpenCode Spotify registration and Spotify integration were removed.",
     )
     ui.bullet(`Kept: ${keptSummary(result)}.`)
     if (result.mode === "complete") {

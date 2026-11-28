@@ -136,9 +136,9 @@ test("plain reporter maps events to the legacy Ui strings", () => {
 
   assert.deepEqual(ui.lines, [
     "Demo",
-    "1. first",
-    "2. second (verification only)",
-    "3. third",
+    "[1/3] first",
+    "[2/3] second (verification only)",
+    "[3/3] third",
     "ok: first",
     "error: Stopped at: b - second",
     "   Reason: boom",
@@ -156,7 +156,7 @@ test("plain reporter maps events to the legacy Ui strings", () => {
   dryReport.step("x", "skipped", "dry-run")
   dryReport.log("info", "  Dry run: no changes were made.")
   dryReport.emit({ type: "result", code: 0, at: 1 })
-  assert.deepEqual(dryUi.lines, ["Dry", "1. mutate", "dry: mutate", "  Dry run: no changes were made."])
+  assert.deepEqual(dryUi.lines, ["Dry", "[1/1] mutate", "dry: mutate", "  Dry run: no changes were made."])
 })
 
 test("executePlan emits ordered progress events and keeps secrets out", async () => {
@@ -569,8 +569,8 @@ test("executePlan through createPlainPresentation().report keeps legacy strings"
   assert.equal(success.outcome.status, "completed")
   assert.deepEqual(success.lines, [
     "Demo",
-    "   - 1. first",
-    "   - 2. second (verification only)",
+    "   - [1/2] first",
+    "   - [2/2] second (verification only)",
     "  [OK] first",
     "  [OK] second",
     "  [OK] Plan completed.",
@@ -584,9 +584,9 @@ test("executePlan through createPlainPresentation().report keeps legacy strings"
   assert.equal(failure.outcome.status, "failed")
   assert.deepEqual(failure.lines, [
     "Demo",
-    "   - 1. first",
-    "   - 2. second",
-    "   - 3. third",
+    "   - [1/3] first",
+    "   - [2/3] second",
+    "   - [3/3] third",
     "  [OK] first",
     "  [XX] Stopped at: b - second",
     "   Reason: boom",

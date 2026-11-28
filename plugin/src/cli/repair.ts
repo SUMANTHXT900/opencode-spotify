@@ -11,7 +11,7 @@ import { addGlobalPlugin, reconcileRegistration, removeGlobalPlugin } from "./op
 import { bridgeOperation } from "./bridge.ts"
 import { OperationCancelled } from "./cancel.ts"
 import { detectEnvironment } from "./detect.ts"
-import { cancelAwareRuntime, executePlan, maybeApplyBridge, planExitCode, registrationSpec } from "./plan.ts"
+import { cancelAwareRuntime, executePlan, maybeApplyBridge, planExitCode, printSeamlessFinalReport, registrationSpec } from "./plan.ts"
 import type { PlanOutcome } from "./plan.ts"
 import { buildRepairView, renderRepairViewPlain } from "./ui/repair-view.ts"
 import type { RepairView } from "./ui/repair-view.ts"
@@ -135,14 +135,14 @@ export function assessRepair(ctx: OperationContext): RepairAssessment {
   if (plugin.local) {
     issues.push({ id: "local-registration", kind: "registration", description: "A local development path is registered instead of the global package", repairable: true })
     if (plugin.spec) steps.push(removeRegistrationStep(ctx, plugin.spec, `Remove the local development registration ${plugin.spec}`))
-    steps.push(registerStep(ctx, `Register ${registrationSpec(ctx)} globally`))
+    steps.push(registerStep(ctx, `Install OpenCode Spotify plugin ${registrationSpec(ctx)} (global registration)`))
   } else if (!plugin.registered) {
     issues.push({ id: "missing-registration", kind: "registration", description: "The global OpenCode registration is missing", repairable: true })
-    steps.push(registerStep(ctx, `Register ${registrationSpec(ctx)} globally`))
+    steps.push(registerStep(ctx, `Install OpenCode Spotify plugin ${registrationSpec(ctx)} (global registration)`))
   } else if (brokenVersion) {
     issues.push({ id: "broken-registration", kind: "registration", description: "The registered plugin has no usable version", repairable: true })
     steps.push(removeRegistrationStep(ctx, plugin.spec ?? "opencode-spotify", "Remove the unreadable global registration"))
-    steps.push(registerStep(ctx, `Register ${registrationSpec(ctx)} globally`))
+    steps.push(registerStep(ctx, `Install OpenCode Spotify plugin ${registrationSpec(ctx)} (global registration)`))
   }
 
   const credentialProblem = detection.bridge.configExists && !detection.bridge.credentialValid
@@ -154,7 +154,7 @@ export function assessRepair(ctx: OperationContext): RepairAssessment {
     issues.push({
       id: "invalid-credentials",
       kind: "credentials",
-      description: "The owned bridge credential file is invalid; it must be regenerated",
+      description: "The OpenCode Spotify credential file is invalid; it must be regenerated",
       repairable: true,
     })
   }
@@ -162,31 +162,31 @@ export function assessRepair(ctx: OperationContext): RepairAssessment {
     issues.push({
       id: "extension-problem",
       kind: "extension",
-      description: "The owned extension file or its Spicetify registration is missing or stale",
+      description: "The Spotify integration extension file or its Spicetify registration is missing or stale",
       repairable: true,
     })
   } else if (!detection.bridge.installed || detection.bridge.registration !== "current") {
     issues.push({
       id: "bridge-problem",
       kind: "bridge",
-      description: "The owned bridge extension is missing, stale or unregistered",
+      description: "The Spotify integration is missing, stale or unregistered",
       repairable: true,
     })
   }
 
   if (bridgeNeedsRepair) {
     if (!detection.spicetify.available) {
-      blockers.push("Spicetify is not detected, so the owned bridge cannot be repaired automatically. Install Spicetify once with `npx opencode-spotify setup`, then rerun repair. Repair will not install it.")
+      blockers.push("Spicetify is not detected, so OpenCode Spotify cannot be repaired automatically. Install Spicetify once with `npx opencode-spotify setup`, then rerun repair. Repair will not install it.")
       for (const step of troubleshootingSteps("spicetify")) blockers.push(step)
     } else if (!detection.pwsh) {
-      blockers.push("PowerShell 7 (pwsh) is not available, so the owned bridge cannot be repaired automatically. Install PowerShell 7 and rerun repair.")
+      blockers.push("PowerShell 7 (pwsh) is not available, so OpenCode Spotify cannot be repaired automatically. Install PowerShell 7 and rerun repair.")
       for (const step of troubleshootingSteps("pwsh")) blockers.push(step)
     } else {
       steps.push({
         id: "repair-bridge",
         description: credentialProblem
-          ? "Regenerate the invalid owned bridge credentials and re-provision the extension (valid credentials are reused otherwise)"
-          : "Repair the owned bridge extension and Spicetify registration (valid credentials reused)",
+          ? "Regenerate the invalid credentials and re-provision the Spotify integration (existing setup is kept otherwise)"
+          : "Repair Spotify integration (bridge extension; existing setup kept)",
         mutates: true,
         run: async () => {
           const result = await bridgeOperation(cancelAwareRuntime(ctx.runtime, ctx.cancel), detection.bridge.credentialValid ? "repair" : "install", {
@@ -221,9 +221,10 @@ export function assessRepair(ctx: OperationContext): RepairAssessment {
  * forced re-sync reports honestly and never claims work it did not do.
  */
 async function runForcedResync(ctx: OperationContext): Promise<number> {
+  const startedAt = ctx.runtime.now()
   const steps: PlanStep[] = [{
     id: "repair-bridge",
-    description: "Re-sync the owned bridge extension and Spicetify registration (user-requested; valid credentials reused)",
+    description: "Re-sync Spotify integration and Spicetify registration (user-requested; existing setup kept)",
     mutates: true,
     run: async () => {
       const result = await bridgeOperation(cancelAwareRuntime(ctx.runtime, ctx.cancel), ctx.detection.bridge.credentialValid ? "repair" : "install", {
@@ -243,7 +244,8 @@ async function runForcedResync(ctx: OperationContext): Promise<number> {
   })
   renderRepairNotes(ctx.ui, repairView)
 
-  const outcome = await executePlan(ctx, "Repair plan", steps)
+  // Seamless: zero "Apply this plan?" prompt.
+  const outcome = await executePlan(ctx, "Repair plan", steps, { approved: true })
   if (outcome.status === "cancelled") {
     reportCancelledPlan(ctx, outcome)
     return 130
@@ -262,10 +264,17 @@ async function runForcedResync(ctx: OperationContext): Promise<number> {
     reportCancelledApply(ctx, applied.code, applied.applied)
     return applied.code
   }
-  ctx.ui.section("Repair summary")
-  ctx.ui.kv("Global plugin", next.opencode.plugin.version ?? "unchanged")
-  ctx.ui.kv("Bridge", applied.applied ? "re-synced and applied" : "re-synced; apply pending")
-  ctx.ui.bullet("Restart running OpenCode processes after repair.")
+  printSeamlessFinalReport(ctx, {
+    status: applied.applied ? "Repaired and applied" : ctx.options.noApply ? "Repaired (apply skipped)" : "Repaired (already up to date)",
+    pluginVersion: next.opencode.plugin.version,
+    configPath: next.opencode.configPath,
+    spicetifyVersion: next.spicetify.version,
+    spicetifyPath: next.spicetify.path,
+    marketplace: "already installed",
+    apply: ctx.options.noApply ? "skipped (--no-apply)" : applied.applied ? "applied" : "already up to date",
+    durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+    verboseExtras: [],
+  })
   return 0
 }
 
@@ -277,6 +286,7 @@ async function runForcedResync(ctx: OperationContext): Promise<number> {
  */
 export async function runRepair(ctx: OperationContext): Promise<number> {
   const { ui, detection } = ctx
+  const startedAt = ctx.runtime.now()
   if (!detection.windows) {
     ui.error("Repair is supported on Windows only. No changes were made.")
     return 1
@@ -297,6 +307,8 @@ export async function runRepair(ctx: OperationContext): Promise<number> {
 
   const assessment = assessRepair(ctx)
   const { steps, blockers } = assessment
+  // Seamless auto-apply happens only when a bridge was actually repaired
+  // (bridgePrepared below). An explicit --apply still forces an apply-only run.
   const applyRequested = ctx.options.apply && detection.bridge.registration === "current" && detection.spicetify.available
 
   if (!steps.length && !applyRequested) {
@@ -310,17 +322,9 @@ export async function runRepair(ctx: OperationContext): Promise<number> {
       for (const line of renderRepairViewPlain(view)) ui.line(line)
       return 1
     }
-    // Everything is healthy on disk. In interactive mode offer a forced
-    // re-sync (re-provision the bridge, then apply) instead of only
-    // reporting "nothing to do". Non-interactive and dry-run runs stay
-    // deterministic: no prompt is asked and nothing mutates.
-    if (!ctx.options.nonInteractive && !ctx.options.dryRun && ctx.detection.spicetify.available) {
-      const resync = await ctx.prompt.confirm(
-        "Everything looks installed on disk. Re-sync the bridge and run spicetify apply anyway? [y/N]",
-        { defaultYes: false },
-      )
-      if (resync) return runForcedResync(ctx)
-    }
+    // Seamless: everything healthy reports crisply with zero prompts. The old
+    // forced re-sync offer ("Re-sync anyway? [y/N]") is removed; use
+    // `npx opencode-spotify repair --apply` or reinstall explicitly if needed.
     const view = buildRepairView(steps, {
       dryRun: ctx.options.dryRun,
       nonInteractive: ctx.options.nonInteractive,
@@ -329,26 +333,46 @@ export async function runRepair(ctx: OperationContext): Promise<number> {
     if (detection.bridge.registration === "current") {
       ui.line("  Run `npx opencode-spotify doctor` for a full read-only diagnostics report.")
     }
+    printSeamlessFinalReport(ctx, {
+      status: "Repaired (already up to date)",
+      pluginVersion: detection.opencode.plugin.version,
+      configPath: detection.opencode.configPath,
+      spicetifyVersion: detection.spicetify.version,
+      spicetifyPath: detection.spicetify.path,
+      marketplace: "already installed",
+      apply: "already up to date",
+      durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+      verboseExtras: [],
+    })
     return 0
   }
 
   if (!steps.length && applyRequested) {
-    // Apply-only repair (a previous apply failed or is pending). This keeps
-    // the separate apply consent and never re-installs anything.
+    // Apply-only repair (a previous apply failed or is pending). Seamless
+    // auto-apply; --no-apply opts out (handled inside maybeApplyBridge).
     const applied = await maybeApplyBridge(ctx, detection.spicetify.path, true)
     if (applied.code !== 0) {
       reportCancelledApply(ctx, applied.code, applied.applied)
       return applied.code
     }
-    ui.section("Repair summary")
-    ui.kv("Global plugin", detection.opencode.plugin.version ?? "unchanged")
-    ui.kv("Bridge", applied.applied ? "applied" : "apply pending")
+    printSeamlessFinalReport(ctx, {
+      status: applied.applied ? "Repaired and applied" : "Repaired (already up to date)",
+      pluginVersion: detection.opencode.plugin.version,
+      configPath: detection.opencode.configPath,
+      spicetifyVersion: detection.spicetify.version,
+      spicetifyPath: detection.spicetify.path,
+      marketplace: "already installed",
+      apply: ctx.options.noApply ? "skipped (--no-apply)" : applied.applied ? "applied" : "already up to date",
+      durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+      verboseExtras: [],
+    })
     return 0
   }
 
   // C20 repair screen: one plan source. executePlan owns the step list (a
   // `plan` event with a reporter, or the shared plain screen); only the
   // repair-specific notes/issues are rendered here so nothing is shown twice.
+  // Seamless: pre-approved, zero "Apply this plan?" prompt.
   const repairView = buildRepairView(steps, {
     dryRun: ctx.options.dryRun,
     nonInteractive: ctx.options.nonInteractive,
@@ -356,7 +380,7 @@ export async function runRepair(ctx: OperationContext): Promise<number> {
   })
   renderRepairNotes(ui, repairView)
 
-  const outcome = await executePlan(ctx, "Repair plan", steps)
+  const outcome = await executePlan(ctx, "Repair plan", steps, { approved: true })
   if (outcome.status === "dry-run") {
     for (const blocker of blockers) ui.warn(blocker)
     return 0
@@ -404,22 +428,34 @@ export async function runRepair(ctx: OperationContext): Promise<number> {
   const bridgeRepaired = outcome.completed.includes("repair-bridge")
   const registrationRepaired = outcome.completed.includes("register-global-plugin") ||
     outcome.completed.includes("remove-local-registration")
-  ui.section("Repair summary")
-  ui.kv("Global plugin", registrationRepaired ? (next.opencode.plugin.version ?? "registered") : "unchanged")
-  ui.kv(
-    "Bridge",
-    bridgeRepaired
-      ? applied.applied
-        ? "repaired and applied"
-        : "repaired; apply pending"
-      : applied.applied
-        ? "applied"
-        : "unchanged",
-  )
-  ui.bullet("Restart running OpenCode processes after repair.")
-  if (assessment.credentialProblem) {
-    ui.bullet("Credentials were regenerated because the previous file was invalid; reinstall the bridge if another copy exists.")
+  if (ctx.options.verbose) {
+    ui.section("Repair summary")
+    ui.kv("Global plugin", registrationRepaired ? (next.opencode.plugin.version ?? "registered") : "unchanged")
+    ui.kv(
+      "Bridge",
+      bridgeRepaired
+        ? applied.applied
+          ? "repaired and applied"
+          : "repaired; apply pending"
+        : applied.applied
+          ? "applied"
+          : "unchanged",
+    )
+    if (assessment.credentialProblem) {
+      ui.bullet("Credentials were regenerated because the previous file was invalid; reinstall the bridge if another copy exists.")
+    }
   }
+  printSeamlessFinalReport(ctx, {
+    status: applied.applied ? "Repaired and applied" : ctx.options.noApply ? "Repaired (apply skipped)" : bridgeRepaired || registrationRepaired ? "Repaired (already up to date)" : "Repaired (already up to date)",
+    pluginVersion: next.opencode.plugin.version,
+    configPath: next.opencode.configPath,
+    spicetifyVersion: next.spicetify.version,
+    spicetifyPath: next.spicetify.path,
+    marketplace: "already installed",
+    apply: ctx.options.noApply ? "skipped (--no-apply)" : applied.applied ? "applied" : "already up to date",
+    durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+    verboseExtras: assessment.credentialProblem ? ["Credentials were regenerated because the previous file was invalid."] : [],
+  })
   return blockers.length ? 1 : 0
 }
 

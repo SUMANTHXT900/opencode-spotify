@@ -98,7 +98,7 @@ test("selectUninstallMode passes the safe default and maps every outcome", async
   assert.equal(await selectUninstallMode(mockPrompt({ choices: ["something-else"] })), "cancelled")
 })
 
-test("plugin-only scope lists exactly the registration and owned bridge, and keeps credentials", () => {
+test("plugin-only scope lists exactly the registration and Spotify integration, and keeps credentials", () => {
   const scope = buildUninstallScope("plugin-only", inventory())
 
   assert.equal(scope.destructive, false)
@@ -361,7 +361,7 @@ test("plugin-only result makes the retained credentials explicit", () => {
   })
 
   const text = ui.lines.join("\n")
-  assert.ok(text.includes("registration and owned bridge were removed"))
+  assert.ok(text.includes("registration and Spotify integration were removed"))
   assert.ok(text.includes("credentials and pinned Origin (for reinstall)"))
   assert.ok(!text.includes("Complete removal finished"))
   assert.ok(!text.includes("Still present"))

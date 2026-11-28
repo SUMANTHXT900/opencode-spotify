@@ -30,11 +30,10 @@ export function createUi(log: Logger, options: { color: boolean; json: boolean }
   }
   return {
     banner(version, windows) {
+      // Single crisp header per run: one line, never repeated. The classic
+      // menu and explicit commands print their own content below this.
       const platform = windows ? "Windows" : "Non-Windows (unsupported for live use)"
-      write("")
-      write(paint(color, ansi.bold, "  OpenCode Spotify"))
-      write(paint(color, ansi.dim, `  Installer v${version} - ${platform}`))
-      write("")
+      write(paint(color, ansi.bold, `OpenCode Spotify v${version} (${platform})`))
     },
     title: (text) => write(paint(color, ansi.bold, text)),
     section: (text) => { write(""); write(paint(color, ansi.bold, text)) },

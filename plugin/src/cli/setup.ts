@@ -7,7 +7,7 @@ import type { CancelToken } from "./cancel.ts"
 // @ts-ignore – resolves once Agent 1's marketplace module lands.
 import type * as MarketplaceContract from "./marketplace.ts"
 import { detectEnvironment } from "./detect.ts"
-import { addGlobalPlugin, listPlugins, neutralCwd, projectPlugins, reconcileRegistration, removeGlobalPlugin, stalePluginSpecs } from "./opencode.ts"
+import { addGlobalPlugin, listPlugins, neutralCwd, projectPlugins, removeGlobalPlugin, stalePluginSpecs, verifyRegistrationWithRetries } from "./opencode.ts"
 import { bridgeOperation } from "./bridge.ts"
 import {
   compareVersions,
@@ -18,20 +18,18 @@ import {
   OFFICIAL_INSTALLER_SHA256,
   REVIEWED_SPICETIFY_RELEASES,
 } from "./compat.ts"
-import { installSpicetify } from "./spicetify-official.ts"
+import { installSpicetify, ensureSpicetifyFirstRun, fullStepFailure, redactSecrets } from "./spicetify-official.ts"
 import type { OfficialInstallerDeps, OfficialInstallerOptions } from "./spicetify-official.ts"
 import type { SpicetifyRelease } from "./spicetify-release.ts"
 import {
   officialInstallPlan,
   renderPlanPreview,
   renderPostManualInstructions,
-  renderSelectionScreen,
   runInstallWizard,
-  selectInstallMethod,
 } from "./ui/install-wizard.ts"
-import type { InstallWizardInput, OfficialInstallerPin } from "./ui/install-wizard.ts"
-import { describePluginUpdate, updateAvailability } from "./update-plan.ts"
-import { cancelAwareRuntime, executePlan, isSpotifyPluginId, maybeApplyBridge, planExitCode } from "./plan.ts"
+import type { OfficialInstallerPin } from "./ui/install-wizard.ts"
+import { describePluginUpdate, shouldAdvertiseBeta, updateAvailability } from "./update-plan.ts"
+import { cancelAwareRuntime, executePlan, formatSeamlessDuration, isSpotifyPluginId, maybeApplyBridge, planExitCode, printSeamlessFinalReport, seamlessStep } from "./plan.ts"
 import type { PlanOutcome } from "./plan.ts"
 import { runRepair } from "./repair.ts"
 import { runUninstall } from "./uninstall.ts"
@@ -346,7 +344,10 @@ async function preflightOfficialInstall(ctx: OperationContext): Promise<Official
       reason: "Unknown CPU architecture; refusing to guess the release asset. Use --spicetify=manual.",
     }
   }
-  ui.kv("Architecture", `${arch} (runtime ${runtime.arch}${processorArch ? `; PROCESSOR_ARCHITECTURE=${processorArch}` : ""})`)
+  // Seamless: the preflight dump lives behind --verbose. Verification still runs.
+  if (ctx.options.verbose) {
+    ui.kv("Architecture", `${arch} (runtime ${runtime.arch}${processorArch ? `; PROCESSOR_ARCHITECTURE=${processorArch}` : ""})`)
+  }
 
   const existing = await runtime.which("spicetify").catch(() => undefined)
   if (existing) {
@@ -419,19 +420,25 @@ async function preflightOfficialInstall(ctx: OperationContext): Promise<Official
       reason: `PowerShell is in ${parsed.languageMode} mode. The official installer requires FullLanguage; use --spicetify=manual instead.`,
     }
   }
-  ui.kv("PowerShell", `${parsed.version} (${parsed.languageMode}, not elevated)`)
-  if (parsed.freeMb === null) {
-    ui.line("  Disk space: could not be determined; ensure at least 100 MB is free on the %LOCALAPPDATA% drive.")
-  } else if (parsed.freeMb < 100) {
+  if (ctx.options.verbose) {
+    ui.kv("PowerShell", `${parsed.version} (${parsed.languageMode}, not elevated)`)
+    if (parsed.freeMb === null) {
+      ui.line("  Disk space: could not be determined; ensure at least 100 MB is free on the %LOCALAPPDATA% drive.")
+    } else if (parsed.freeMb < 100) {
+      ui.warn(`Only ${parsed.freeMb} MB is free on ${parsed.drive ?? "the install drive"}; the official installer needs roughly 100 MB.`)
+    } else {
+      ui.line(`  Disk space: ${parsed.freeMb} MB free on ${parsed.drive ?? "the install drive"} (about 100 MB needed).`)
+    }
+  } else if (parsed.freeMb !== null && parsed.freeMb < 100) {
     ui.warn(`Only ${parsed.freeMb} MB is free on ${parsed.drive ?? "the install drive"}; the official installer needs roughly 100 MB.`)
-  } else {
-    ui.line(`  Disk space: ${parsed.freeMb} MB free on ${parsed.drive ?? "the install drive"} (about 100 MB needed).`)
   }
   return { ok: true, pwsh, arch, freeMb: parsed.freeMb, drive: parsed.drive }
 }
 
 function installRunDetail(error: string | undefined): string | undefined {
-  return error ? sanitizeDetail(error) : undefined
+  // ISS-1: never truncate the failure. Secrets are still redacted, but the
+  // full message reaches the wizard detail and the manual fallback.
+  return error ? redactSecrets(error) : undefined
 }
 
 function isCancelledResult(result: CommandResult): boolean {
@@ -486,16 +493,38 @@ export interface EnsureSpicetifyDeps extends OfficialInstallerDeps {
  * with `marketplace: false` / `--no-marketplace`). Soft-fail isolation:
  * inspection/install failures warn and continue — they never fail setup.
  * `dryRun`/`offline` flow through to installMarketplace.
+ *
+ * Root-cause note for the clean-slate silent skip: the previous version was
+ * silent on success (no progress, no [OK]) and the final summary never
+ * mentioned Marketplace, so a fresh install looked like it never ran. This
+ * version prints one progress line, one [OK]/[!!] outcome, and returns a
+ * display status for the final report. It must run before `spicetify apply`
+ * so Spotify actually loads it.
  */
+export type MarketplaceEnsureStatus =
+  | "installed"
+  | "already installed"
+  | "skipped (--no-marketplace)"
+  | "skipped"
+  | "failed (non-fatal)"
+  | "dry-run"
+
 export async function ensureMarketplace(
   ctx: OperationContext,
   deps: Pick<EnsureSpicetifyDeps, "inspectMarketplace" | "installMarketplace"> = {},
-): Promise<{ installed: boolean }> {
-  if (ctx.options.marketplace === false) return { installed: false }
-  if (ctx.cancel.requested) return { installed: false }
+): Promise<{ installed: boolean; status: MarketplaceEnsureStatus }> {
+  if (ctx.options.marketplace === false) return { installed: false, status: "skipped (--no-marketplace)" }
+  if (ctx.cancel.requested) return { installed: false, status: "skipped" }
   const runtime = cancelAwareRuntime(ctx.runtime, ctx.cancel)
+  // Re-read detection when Spicetify was freshly installed in this same run:
+  // ctx.detection may predate the install, so a stale `available: false`
+  // must not silently skip Marketplace. The caller refreshes detection after
+  // the install; when still unavailable we report (not silently skip).
   const spicetify = ctx.detection.spicetify
-  if (!spicetify.available) return { installed: false }
+  if (!spicetify.available) {
+    if (ctx.options.verbose) ctx.ui.warn("Marketplace skipped: Spicetify is not detected yet.")
+    return { installed: false, status: "skipped" }
+  }
   try {
     const inspect = deps.inspectMarketplace ?? (await loadMarketplace())?.inspectMarketplace
     if (inspect) {
@@ -503,18 +532,20 @@ export async function ensureMarketplace(
         const state = await inspect(runtime, spicetify)
         if (state && (state as { installed?: boolean }).installed === true &&
           (state as { registered?: boolean }).registered === true) {
-          return { installed: false }
+          if (ctx.options.verbose) ctx.ui.line("  Spicetify Marketplace already installed.")
+          return { installed: false, status: "already installed" }
         }
       } catch (error) {
         ctx.ui.warn(`Marketplace inspection failed; continuing without it. Detail: ${sanitizeDetail(error instanceof Error ? error.message : "unknown error")}`)
-        return { installed: false }
+        return { installed: false, status: "failed (non-fatal)" }
       }
     }
     const install = deps.installMarketplace ?? (await loadMarketplace())?.installMarketplace
     if (!install) {
       ctx.ui.warn("Spicetify Marketplace is not installed (marketplace module unavailable); continuing without it. Re-run setup without --no-marketplace once the marketplace module is available.")
-      return { installed: false }
+      return { installed: false, status: "failed (non-fatal)" }
     }
+    if (!ctx.options.dryRun) ctx.ui.line("  Installing Spicetify Marketplace...")
     let result: { status: string; error?: string; guidance?: string }
     try {
       result = await install(runtime, spicetify, {
@@ -523,19 +554,33 @@ export async function ensureMarketplace(
         cancel: ctx.cancel,
       })
     } catch (error) {
+      // Full error.cause chain: installMarketplace already includes cause, and
+      // sanitizeDetail preserves it; never collapse to "fetch failed".
       ctx.ui.warn(`Marketplace installation failed; continuing without it. Detail: ${sanitizeDetail(error instanceof Error ? error.message : "unknown error")}`)
-      return { installed: false }
+      return { installed: false, status: "failed (non-fatal)" }
     }
     if (result.status === "failed") {
       const detail = result.error ? ` Detail: ${sanitizeDetail(result.error)}` : ""
       const guidance = result.guidance ? ` ${result.guidance}` : ""
       ctx.ui.warn(`Marketplace installation failed; continuing without it.${detail}${guidance}`)
-      return { installed: false }
+      return { installed: false, status: "failed (non-fatal)" }
     }
-    return { installed: result.status === "installed" }
+    if (result.status === "dry-run") return { installed: false, status: "dry-run" }
+    if (result.status === "skipped-offline") {
+      const detail = result.error ? ` Detail: ${sanitizeDetail(result.error)}` : ""
+      const guidance = result.guidance ? ` ${result.guidance}` : ""
+      ctx.ui.warn(`Marketplace skipped (offline).${detail}${guidance}`)
+      return { installed: false, status: "skipped" }
+    }
+    if (result.status === "already-installed") return { installed: false, status: "already installed" }
+    if (result.status === "installed") {
+      ctx.ui.success("Spicetify Marketplace installed.")
+      return { installed: true, status: "installed" }
+    }
+    return { installed: result.status === "installed", status: "skipped" }
   } catch (error) {
     ctx.ui.warn(`Marketplace setup was skipped; continuing. Detail: ${sanitizeDetail(error instanceof Error ? error.message : "unknown error")}`)
-    return { installed: false }
+    return { installed: false, status: "failed (non-fatal)" }
   }
 }
 
@@ -572,13 +617,18 @@ export async function ensureSpicetify(
   // dropped. Verification wording follows the reviewed digest ledger.
   // `available` reflects current detection: no existing copy means no warning.
   const pin = spicetifyOfficialPin(target?.version ?? null, ctx.detection.spicetify.available, { arch: officialArchToken(runtime) })
+  // Single-output progress: reporter when attached, else the legacy two-space
+  // Ui line. Callers must not also ui.line the same message (no `spicetify:` duplicates).
   const progress = (message: string): void => {
     try {
-      // Indeterminate only: no fabricated percentages.
-      ctx.report?.progress("spicetify", message)
+      if (ctx.report && typeof ctx.report.progress === "function") {
+        ctx.report.progress("spicetify", message)
+        return
+      }
     } catch {
-      // Progress presentation is best-effort; the installation result is authoritative.
+      // Presentation failures are non-fatal; fall through to the Ui line.
     }
+    ui.line(`  ${message}`)
   }
   const manualDetails = (): string => targetDetails(runtime, target)
   const handleManual = async (): Promise<EnsureSpicetifyStatus> => {
@@ -596,31 +646,10 @@ export async function ensureSpicetify(
 
   ui.section("Spicetify is required")
   ui.line("  Spicetify is the supported integration layer for Spotify Desktop.")
-  let mode = options.spicetify
-  let selectionRendered = false
-  if (mode === "ask") {
-    if (options.nonInteractive) {
-      ui.error("Spicetify is not installed. Re-run noninteractive setup with --spicetify=manual or --spicetify=skip. (--spicetify=auto requires an interactive console and exits 2 without approval.)")
-      return "failed"
-    }
-    const input: InstallWizardInput = {
-      installedVersion: ctx.detection.spicetify.version,
-      latestVersion: target?.version ?? null,
-      pin,
-      dryRun: options.dryRun,
-      nonInteractive: false,
-    }
-    renderSelectionScreen(ui, input)
-    selectionRendered = true
-    const selected = await selectInstallMethod(ctx.prompt, input)
-    if (ctx.cancel.requested) return "cancelled"
-    if (selected === "cancel") {
-      ui.line("  Exited without installing Spicetify or changing anything.")
-      return "declined"
-    }
-    if (selected === "manual") return handleManual()
-    mode = "auto"
-  }
+  // Seamless: `ask` auto-runs the pinned official installer with zero
+  // sub-menu and zero [y/N]. Explicit `--spicetify=manual|skip` still opts out.
+  let mode = options.spicetify === "ask" ? "auto" : options.spicetify
+  const selectionRendered = true
   if (mode === "skip") {
     ui.line("  Exited without installing Spicetify or changing anything.")
     return "declined"
@@ -640,18 +669,16 @@ export async function ensureSpicetify(
   }
   if (ctx.cancel.requested) return "cancelled"
 
-  // Noninteractive official installs are never silently approved; the wizard
-  // returns confirmation-required and runSetup exits 2.
-  if (!options.nonInteractive) {
-    progress("Running preflight checks")
-    ui.section("Official Spicetify installer preflight")
-    const preflight = await preflightOfficialInstall(ctx)
-    if (ctx.cancel.requested) return "cancelled"
-    if (!preflight.ok) {
-      ui.error(preflight.reason)
-      manualSpicetifyInstructions(ui, manualDetails())
-      return "failed"
-    }
+  // Preflight always runs (interactive and noninteractive); the 40-line
+  // Architecture/PowerShell/disk dump lives behind --verbose.
+  progress("Running preflight checks")
+  if (options.verbose) ui.section("Official Spicetify installer preflight")
+  const preflight = await preflightOfficialInstall(ctx)
+  if (ctx.cancel.requested) return "cancelled"
+  if (!preflight.ok) {
+    ui.error(preflight.reason)
+    manualSpicetifyInstructions(ui, manualDetails())
+    return "failed"
   }
 
   const suspend = ui.suspend
@@ -666,10 +693,12 @@ export async function ensureSpicetify(
     installedVersion: ctx.detection.spicetify.version,
     method: "official",
     dryRun: false,
-    nonInteractive: options.nonInteractive,
+    nonInteractive: false,
     verbose: options.verbose,
     pin,
     selectionRendered,
+    // Seamless: zero sub-menu, zero [y/N]. SHA-256 + Authenticode stay enforced.
+    autoApprove: true,
     installOfficial: async () => {
       if (ctx.cancel.requested) {
         installerCancelled = true
@@ -682,14 +711,14 @@ export async function ensureSpicetify(
         offline: options.offline,
         nonInteractive: false,
         interactive: true,
-        // The wizard already obtained the single explicit approval.
+        // Seamless auto-approval: the verified pinned installer runs directly.
         approve: async () => true,
         log: {
           out: options.verbose ? (line: string) => ui.line(`  ${line}`) : () => {},
           err: (line: string) => ctx.log.err(line),
         },
+        // Single output: reporter when attached, else one Ui line (no duplicates).
         onProgress: (line) => {
-          ui.line(`  ${line}`)
           progress(line)
         },
         cancel: ctx.cancel,
@@ -769,7 +798,7 @@ function registrationStep(ctx: OperationContext, spec: string | null): PlanStep 
   const target = spec ?? (ctx.options.packageSpec ?? `opencode-spotify@${ctx.installerVersion}`)
   return {
     id: "register-global-plugin",
-    description: `Register ${target} in the global OpenCode configuration (native opencode plugin add)`,
+    description: `Install OpenCode Spotify plugin ${target} (global registration)`,
     mutates: true,
     run: async () => {
       ctx.ui.line(`  Running: opencode plugin add ${target} (up to 90s; progress shown after completion)`)
@@ -800,22 +829,44 @@ function registrationStep(ctx: OperationContext, spec: string | null): PlanStep 
         throw cancelledStepError("register-global-plugin", "Global plugin registration was cancelled")
       }
       if (result.code === 0) return
-      // B01: a failed or timed-out mutation may have completed server-side.
-      // Reconcile the observed state before deciding success/failure.
-      const reconciled = await reconcileRegistration(runtime)
+      // ISS-1: print the full unwrapped error now. The plan runner only
+      // repeats a truncated summary afterwards; the complete detail (exit
+      // code, full streams, path, hint) must already be on screen.
+      const fail = (message: string): never => {
+        ctx.ui.error(message)
+        throw new Error(message)
+      }
+      // ISS-4: a failed or timed-out mutation may have completed server-side.
+      // Verify with bounded retries (plus the global config fallback) before
+      // deciding success/failure, and surface the real list error. A real add
+      // failure always wins over a concurrent cancellation request, so the
+      // verification runs without the token: the observed state decides.
+      const reconciled = await verifyRegistrationWithRetries(runtime, { expectedId: target })
       if (reconciled.state === "registered") {
         const detail = result.timedOut
-          ? `the registration command timed out but ${reconciled.match?.version ?? "the plugin"} is now listed; treating as recovered`
+          ? `the registration command timed out but ${reconciled.match?.version ?? reconciled.configSpec ?? "the plugin"} is now listed; treating as recovered`
           : `the registration command reported failure but the plugin is now listed; treating as recovered`
         ctx.ui.warn(`${detail}. Detail: ${result.error ?? "unknown error"}`)
         return
       }
       if (reconciled.state === "unknown") {
-        throw new Error(`${result.error ?? "opencode plugin add failed"} (verification also failed: ${reconciled.detail ?? "plugin list did not complete"}; state is unknown, not proven absent)`)
+        fail(fullStepFailure({
+          step: "opencode plugin add failed",
+          file: "opencode",
+          args: ["plugin", "add", target],
+          result,
+          hint: `Verification also failed (${reconciled.detail ?? "plugin list did not complete"}); state is unknown, not proven absent. Rerun \`npx opencode-spotify doctor\`; no blind retry was attempted.`,
+        }))
       }
-      throw new Error(result.timedOut
-        ? `opencode plugin add timed out and the plugin is still absent; rerun setup to retry (no blind retry was attempted). Detail: ${result.error ?? "timeout"}`
-        : (result.error ?? "opencode plugin add failed"))
+      fail(fullStepFailure({
+        step: result.timedOut
+          ? "opencode plugin add timed out and the plugin is still absent"
+          : "opencode plugin add failed",
+        file: "opencode",
+        args: ["plugin", "add", target],
+        result,
+        hint: "Rerun setup to retry (no blind retry was attempted). Run `npx opencode-spotify doctor` for details.",
+      }))
     },
   }
 }
@@ -823,7 +874,7 @@ function registrationStep(ctx: OperationContext, spec: string | null): PlanStep 
 function bridgeStep(ctx: OperationContext, operation: "install" | "repair"): PlanStep {
   return {
     id: `bridge-${operation}`,
-    description: `${operation === "install" ? "Install" : "Repair"} the owned Spicetify bridge extension (credentials reused unless explicitly rotated)`,
+    description: `${operation === "install" ? "Provision" : "Repair"} Spotify integration (bridge extension; existing setup kept)`,
     mutates: true,
     run: async () => {
       const result = await bridgeOperation(cancelAwareRuntime(ctx.runtime, ctx.cancel), operation, {
@@ -834,7 +885,13 @@ function bridgeStep(ctx: OperationContext, operation: "install" | "repair"): Pla
       if (isCancelledResult(result)) {
         throw cancelledStepError(`bridge-${operation}`, `Bridge ${operation} was cancelled`)
       }
-      if (result.code !== 0) throw new Error(result.error ?? `Bridge ${operation} failed`)
+      if (result.code !== 0) {
+        // ISS-1: print the full unwrapped error now; the plan runner only
+        // repeats a truncated summary afterwards.
+        const failure = result.error ?? `Bridge ${operation} failed`
+        ctx.ui.error(failure)
+        throw new Error(failure)
+      }
     },
   }
 }
@@ -848,7 +905,10 @@ export function pluginUpdateLine(
   if (info.target) return `${current} -> ${info.target}`
   switch (info.status) {
     case "current": {
-      const betaNote = info.beta && info.beta !== info.stable ? `; beta ${info.beta} available` : ""
+      // ISS-5: only advertise a beta when SemVer proves it is newer than the
+      // installed version. An older beta (0.6.0-beta.4 < 0.6.0) is never shown
+      // as available to a stable install.
+      const betaNote = info.beta && shouldAdvertiseBeta(installed, info.beta) ? `; beta ${info.beta} available` : ""
       return `${current} (current${betaNote})`
     }
     case "registry-older":
@@ -1033,7 +1093,8 @@ async function maintenance(ctx: OperationContext, deps: EnsureSpicetifyDeps = {}
     }
     steps.push(registrationStep(ctx, null))
     if (detection.bridge.registration !== "current") steps.push(bridgeStep(ctx, "install"))
-    const outcome = await executePlan(ctx, "Switch to the published package", steps)
+    // The maintenance "switch" choice is the consent; no second "Apply this plan?" prompt.
+    const outcome = await executePlan(ctx, "Switch to the published package", steps, { approved: true })
     // A real failure or missing confirmation always wins over a concurrent
     // cancellation request; only a cancelled plan maps to 130.
     if (outcome.status === "cancelled") {
@@ -1070,6 +1131,7 @@ async function maintenance(ctx: OperationContext, deps: EnsureSpicetifyDeps = {}
  */
 export async function runSetup(ctx: OperationContext, deps: EnsureSpicetifyDeps = {}): Promise<number> {
   const { ui } = ctx
+  const startedAt = ctx.runtime.now()
   if (ctx.cancel.requested) return 130
   printPrerequisiteSummary(ctx)
   if (!ctx.detection.windows) {
@@ -1098,11 +1160,12 @@ export async function runSetup(ctx: OperationContext, deps: EnsureSpicetifyDeps 
   if (ctx.options.dryRun) {
     ui.section("Dry-run installation plan")
     let step = 1
-    if (!ctx.detection.spicetify.available) ui.line(`  ${step++}. Install Spicetify with the pinned official installer or manual instructions (separately confirmed).`)
+    if (!ctx.detection.spicetify.available) ui.line(`  ${step++}. Install Spicetify with the pinned official installer (SHA-256 + Authenticode verified; manual with --spicetify=manual).`)
     if (ctx.options.marketplace !== false) ui.line(`  ${step++}. Install the Spicetify Marketplace by default (skip with --no-marketplace).`)
     ui.line(`  ${step++}. Register the published package in the global OpenCode configuration.`)
-    ui.line(`  ${step++}. Install or repair the bridge extension with a per-installation credential.`)
-    ui.line(`  ${step}. Leave \`spicetify apply\` pending for separate authorization.`)
+    ui.line(`  ${step++}. Provision the Spotify integration (bridge extension).`)
+    if (ctx.options.noApply) ui.line(`  ${step}. Leave \`spicetify apply\` skipped (--no-apply).`)
+    else ui.line(`  ${step}. Run \`spicetify apply\` automatically (backup created first when needed).`)
     ui.line("  No files, configuration, registrations, or Spotify state were changed.")
     return 0
   }
@@ -1120,6 +1183,19 @@ export async function runSetup(ctx: OperationContext, deps: EnsureSpicetifyDeps 
     }
     if (spicetify === "declined") return 0
     if (spicetify === "confirmation-required") return 2
+    return 1
+  }
+
+  // ISS-1: a fresh official install only lays down %LOCALAPPDATA%\spicetify.
+  // Initialize %APPDATA%\spicetify (config-xpui.ini, Extensions/, Backup/)
+  // before any bridge install/registration. Any failure halts here with the
+  // full unwrapped error; the bridge is never attempted against an
+  // uninitialized Spicetify directory.
+  if (ctx.cancel.requested) return 130
+  const stateInit = await ensureSpicetifyFirstRun(ctx.runtime, ctx.detection.spicetify.path, { cancel: ctx.cancel })
+  if (stateInit.cancelled || ctx.cancel.requested) return 130
+  if (stateInit.code !== 0 || !stateInit.initialized) {
+    ui.error(stateInit.error ?? "Spicetify state initialization failed; the bridge was not attempted.")
     return 1
   }
 
@@ -1159,11 +1235,31 @@ export async function runSetup(ctx: OperationContext, deps: EnsureSpicetifyDeps 
   if (bridgeNeeded) steps.push(bridgeStep(ctx, detection.bridge.credentialValid ? "repair" : "install"))
   if (!steps.length) {
     ui.success("The installation is already complete and current.")
-    printFinal(ctx, detection.bridge.registration === "current" ? "current" : "pending")
+    // Still ensure Marketplace + apply on an already-complete install so a
+    // missing Marketplace is not silently skipped.
+    const mp = await ensureMarketplace(ctx, deps)
+    if (ctx.cancel.requested) return 130
+    const ap = await maybeApplyBridge(ctx, ctx.detection.spicetify.path, mp.installed)
+    if (ap.code !== 0) return ap.code
+    printSeamlessFinalReport(ctx, {
+      status: ap.applied ? "Installed and applied" : "Installed (already up to date)",
+      pluginVersion: ctx.detection.opencode.plugin.version,
+      configPath: ctx.detection.opencode.configPath,
+      spicetifyVersion: ctx.detection.spicetify.version,
+      spicetifyPath: ctx.detection.spicetify.path,
+      marketplace: mp.status,
+      apply: ctx.options.noApply ? "skipped (--no-apply)" : ap.applied ? "applied" : "already up to date",
+      durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+      verboseExtras: ctx.options.verbose ? [
+        `Installer SHA-256: ${OFFICIAL_INSTALLER_SHA256} (${OFFICIAL_INSTALLER_BYTES} B)`,
+        `Installer revision: ${SPICETIFY_INSTALL_REVISION}`,
+      ] : [],
+    })
     return 0
   }
   if (ctx.cancel.requested) return 130
-  const outcome = await executePlan(ctx, "Installation plan", steps)
+  // Seamless: zero "Apply this plan?" prompt. Dry-run already returned above.
+  const outcome = await executePlan(ctx, "Installation plan", steps, { approved: true })
   // Cancellation only wins when the plan itself was cancelled. A real failure
   // (1) or a missing confirmation (2) always keeps its own exit code.
   if (outcome.status === "cancelled") {
@@ -1172,6 +1268,18 @@ export async function runSetup(ctx: OperationContext, deps: EnsureSpicetifyDeps 
   }
   const code = planExitCode(outcome)
   if (code !== 0) {
+    // ISS-4: refresh detected state before reporting the failure, so a
+    // later-step failure never prints a stale "not registered" summary for
+    // an earlier step that actually succeeded (e.g. `opencode plugin add`
+    // succeeded but the bridge then failed).
+    try {
+      refresh(ctx, await detectEnvironment(ctx.runtime))
+    } catch {
+      // Keep the prior detection; the plan error below is authoritative.
+    }
+    if (ctx.detection.opencode.plugin.registered) {
+      ui.line(`  Global plugin: ${ctx.detection.opencode.plugin.version ?? "unknown"} (registered; a later step failed)`)
+    }
     if (spicetifyWasMissing && ctx.detection.spicetify.available) {
       ui.warn("Completed before this plan: Spicetify installation. It is left in place; rerun setup to continue.")
     }
@@ -1198,12 +1306,25 @@ export async function runSetup(ctx: OperationContext, deps: EnsureSpicetifyDeps 
   // `spicetify apply`. Soft-fail: warnings continue, never a failure. A newly
   // installed Marketplace must also be applied, even when the bridge was
   // already active on disk.
-  const { installed: marketplaceInstalled } = await ensureMarketplace(ctx, deps)
+  const mp = await ensureMarketplace(ctx, deps)
   if (ctx.cancel.requested) return 130
-  // Only a plan that actually prepared the bridge may ask for apply. A
-  // registration-only run must never prompt for `spicetify apply`.
-  const applied = await maybeApplyBridge(ctx, verified.spicetify.path, bridgeNeeded || marketplaceInstalled)
+  // Seamless auto-apply: a registration-only run still applies when Marketplace
+  // was newly installed; --no-apply opts out explicitly.
+  const applied = await maybeApplyBridge(ctx, verified.spicetify.path, bridgeNeeded || mp.installed)
   if (applied.code !== 0) return applied.code
-  printFinal(ctx, applied.applied ? "applied" : bridgeNeeded ? "pending" : "current")
+  printSeamlessFinalReport(ctx, {
+    status: applied.applied ? "Installed and applied" : ctx.options.noApply ? "Installed (apply skipped)" : "Installed (already up to date)",
+    pluginVersion: verified.opencode.plugin.version,
+    configPath: verified.opencode.configPath,
+    spicetifyVersion: verified.spicetify.version,
+    spicetifyPath: verified.spicetify.path,
+    marketplace: mp.status,
+    apply: ctx.options.noApply ? "skipped (--no-apply)" : applied.applied ? "applied" : bridgeNeeded ? "already up to date" : "already up to date",
+    durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+    verboseExtras: ctx.options.verbose ? [
+      `Installer SHA-256: ${OFFICIAL_INSTALLER_SHA256} (${OFFICIAL_INSTALLER_BYTES} B)`,
+      `Installer revision: ${SPICETIFY_INSTALL_REVISION}`,
+    ] : [],
+  })
   return 0
 }

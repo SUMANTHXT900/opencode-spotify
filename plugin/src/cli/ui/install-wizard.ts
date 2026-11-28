@@ -478,7 +478,9 @@ export interface InstallWizardDeps {
   pin?: OfficialInstallerPin
   /** The caller already rendered the selection context; skip the duplicate. */
   selectionRendered?: boolean
-  /** Only invoked after explicit approval. */
+  /** Seamless mode: auto-run the pinned installer with zero sub-menu and zero approval prompt. */
+  autoApprove?: boolean
+  /** Only invoked after explicit approval (or immediately in seamless autoApprove mode). */
   installOfficial?: (pin: OfficialInstallerPin) => InstallRunResult | Promise<InstallRunResult>
 }
 
@@ -489,16 +491,18 @@ function finish(ui: Ui, result: InstallWizardResult): InstallWizardResult {
 
 /**
  * Drive the fresh-install screens. Safe operations (viewing, manual fallback,
- * dry-run) never ask for confirmation; the mutating install asks exactly once.
+ * dry-run) never ask for confirmation; the mutating install asks exactly once,
+ * unless seamless `autoApprove` is set (zero sub-menu, zero approval prompt).
  */
 export async function runInstallWizard(deps: InstallWizardDeps): Promise<InstallWizardResult> {
   const pin = deps.pin ?? OFFICIAL_INSTALLER
+  const auto = deps.autoApprove === true
   const input: InstallWizardInput = {
     installedVersion: deps.installedVersion ?? null,
     latestVersion: null,
     pin,
     dryRun: deps.dryRun === true,
-    nonInteractive: deps.nonInteractive === true,
+    nonInteractive: auto ? false : deps.nonInteractive === true,
     verbose: deps.verbose === true,
   }
   try {
@@ -508,19 +512,24 @@ export async function runInstallWizard(deps: InstallWizardDeps): Promise<Install
   }
   const target = resolveInstallTarget({ ...input, pin })
 
-  if (!deps.selectionRendered) renderSelectionScreen(deps.ui, input)
+  if (!auto && !deps.selectionRendered) renderSelectionScreen(deps.ui, input)
 
   let method = deps.method
   if (!method) {
-    if (deps.nonInteractive) {
+    if (auto) {
+      // Seamless: no sub-menu. A verified target auto-selects the pinned
+      // official installer; otherwise fall back to manual instructions.
+      method = target ? "official" : "manual"
+    } else if (deps.nonInteractive) {
       return finish(deps.ui, {
         status: "confirmation-required",
         method: null,
         version: null,
         detail: "No install method was selected.",
       })
+    } else {
+      method = await selectInstallMethod(deps.prompt, input)
     }
-    method = await selectInstallMethod(deps.prompt, input)
   }
 
   if (method === "manual") {
@@ -547,30 +556,42 @@ export async function runInstallWizard(deps: InstallWizardDeps): Promise<Install
     })
   }
 
-  renderOfficialInstallerExplanation(deps.ui, pin, { ...input, target }, { verbose: input.verbose === true })
-  renderPlanPreview(deps.ui, officialInstallPlan(pin, target))
+  // Seamless: the 40-line preflight/SHA-256/non-effects dump lives behind
+  // --verbose. Crisp default prints nothing here; progress lines carry the run.
+  if (!auto || input.verbose === true) {
+    renderOfficialInstallerExplanation(deps.ui, pin, { ...input, target }, { verbose: input.verbose === true })
+    renderPlanPreview(deps.ui, officialInstallPlan(pin, target))
+  }
 
-  const approval = await approveOfficialInstall(deps.prompt, pin, {
-    dryRun: input.dryRun,
-    nonInteractive: input.nonInteractive,
-    target,
-  })
-  if (approval === "dry-run") {
-    return finish(deps.ui, { status: "dry-run", method: "official", version: null })
-  }
-  if (approval === "unavailable") {
-    return finish(deps.ui, {
-      status: "failed",
-      method: "official",
-      version: null,
-      detail: "No verified Spicetify target version is known; the official installer was refused.",
+  if (auto) {
+    // Zero [y/N]: the verified pinned installer + Authenticode check run
+    // directly. Dry-run still never mutates.
+    if (input.dryRun) {
+      return finish(deps.ui, { status: "dry-run", method: "official", version: null })
+    }
+  } else {
+    const approval = await approveOfficialInstall(deps.prompt, pin, {
+      dryRun: input.dryRun,
+      nonInteractive: input.nonInteractive,
+      target,
     })
-  }
-  if (approval === "confirmation-required") {
-    return finish(deps.ui, { status: "confirmation-required", method: "official", version: null })
-  }
-  if (approval === "declined") {
-    return finish(deps.ui, { status: "declined", method: "official", version: null })
+    if (approval === "dry-run") {
+      return finish(deps.ui, { status: "dry-run", method: "official", version: null })
+    }
+    if (approval === "unavailable") {
+      return finish(deps.ui, {
+        status: "failed",
+        method: "official",
+        version: null,
+        detail: "No verified Spicetify target version is known; the official installer was refused.",
+      })
+    }
+    if (approval === "confirmation-required") {
+      return finish(deps.ui, { status: "confirmation-required", method: "official", version: null })
+    }
+    if (approval === "declined") {
+      return finish(deps.ui, { status: "declined", method: "official", version: null })
+    }
   }
 
   if (!deps.installOfficial) {

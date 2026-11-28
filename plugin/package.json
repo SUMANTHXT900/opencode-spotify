@@ -1,6 +1,6 @@
 {
   "name": "opencode-spotify",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Spotify playback, synchronized lyrics and album art inside the OpenCode terminal UI",
   "type": "module",
   "license": "MIT",
@@ -20,7 +20,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "npm run test:fast",
-    "test:fast": "node --test tests/beta2-regressions.test.ts tests/beta3-channels.test.ts tests/bridge.test.ts tests/cli-bridge.test.ts tests/cli-cancel-token.test.ts tests/cli-children.test.ts tests/cli-core.test.ts tests/cli-ink.test.ts tests/cli-ink-interaction.test.ts tests/cli-install-wizard.test.ts tests/cli-lock-main.test.ts tests/cli-main.test.ts tests/cli-marketplace.test.ts tests/cli-official-installer.test.ts tests/cli-official-security.test.ts tests/cli-opencode.test.ts tests/cli-packaging.test.ts tests/cli-plan-state.test.ts tests/cli-protected-cancel.test.ts tests/cli-repair-view.test.ts tests/cli-setup-official.test.ts tests/cli-spicetify.test.ts tests/cli-state-sync.test.ts tests/cli-status-json.test.ts tests/cli-ui-plain.test.ts tests/cli-uninstall-modes.test.ts tests/cli-uninstall-view.test.ts tests/cli-update-official.test.ts tests/cli-update-view.test.ts tests/cli-workflows.test.ts tests/credentials.test.ts tests/extension.test.ts tests/extension-lifecycle.test.ts tests/installer-lock.test.ts tests/installer.test.ts tests/lyrics-engine.test.ts tests/lyrics-provider.test.ts tests/lyrics-window.test.ts tests/music.test.ts tests/playback-sync.test.ts tests/playback-ui.test.ts tests/player-layout.test.ts tests/rpc.test.ts tests/security.test.ts tests/slider.test.ts tests/slot-placement.test.ts tests/spicetify-release.test.ts tests/state.test.ts tests/package-smoke.test.ts tests/verify-artifact.test.ts tests/test-accounting.test.ts",
+    "test:fast": "node --test tests/beta2-regressions.test.ts tests/beta3-channels.test.ts tests/bridge.test.ts tests/cli-bridge.test.ts tests/cli-cancel-token.test.ts tests/cli-children.test.ts tests/cli-core.test.ts tests/cli-doctor-text.test.ts tests/cli-install-wizard.test.ts tests/cli-lock-main.test.ts tests/cli-main.test.ts tests/cli-marketplace.test.ts tests/cli-official-installer.test.ts tests/cli-official-security.test.ts tests/cli-opencode.test.ts tests/cli-packaging.test.ts tests/cli-plan-state.test.ts tests/cli-protected-cancel.test.ts tests/cli-repair-view.test.ts tests/cli-setup-official.test.ts tests/cli-spicetify.test.ts tests/cli-spicetify-first-run.test.ts tests/cli-state-sync.test.ts tests/cli-status-json.test.ts tests/cli-ui-plain-menu.test.ts tests/cli-ui-plain.test.ts tests/cli-uninstall-clean-slate.test.ts tests/cli-uninstall-modes.test.ts tests/cli-uninstall-view.test.ts tests/cli-update-official.test.ts tests/cli-update-view.test.ts tests/cli-versions-beta.test.ts tests/cli-workflows.test.ts tests/credentials.test.ts tests/extension.test.ts tests/extension-lifecycle.test.ts tests/installer-lock.test.ts tests/installer.test.ts tests/lyrics-engine.test.ts tests/lyrics-provider.test.ts tests/lyrics-window.test.ts tests/music.test.ts tests/playback-sync.test.ts tests/playback-ui.test.ts tests/player-layout.test.ts tests/rpc.test.ts tests/security.test.ts tests/slider.test.ts tests/slot-placement.test.ts tests/spicetify-release.test.ts tests/state.test.ts tests/package-smoke.test.ts tests/verify-artifact.test.ts tests/test-accounting.test.ts",
     "test:accounting": "node scripts/check-test-accounting.mjs",
     "test:bun": "node --test tests/artwork.test.ts tests/layout-render.test.ts tests/tui-state.test.ts",
     "test:render": "bun --preload @opentui/solid/preload tests/render-layout.tsx",
@@ -30,21 +30,24 @@
     "build:cli": "tsc -p tsconfig.cli.json && tsc -p tsconfig.provision.json"
   },
   "dependencies": {
-    "@inkjs/ui": "~2.0.0",
     "@opencode/plugin": "2.3.0",
     "@opentui/core": "0.9.0",
     "@opentui/solid": "0.9.0",
-    "ink": "~7.1.1",
-    "react": "~19.2.9",
     "solid-js": "1.9.19",
     "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
-    "@types/react": "~19.2.0",
     "@types/ws": "^8.18.2",
-    "ink-testing-library": "4.0.0",
     "typescript": "^5.9.0"
+  },
+  "overrides": {
+    "rimraf": "^6.1.0",
+    "@opentelemetry/sdk-trace-base": "2.12.1",
+    "@opentelemetry/sdk-trace-node": "2.12.1",
+    "babel-plugin-module-resolver": {
+      "glob": "^13.0.0"
+    }
   },
   "engines": {
     "node": ">=22.18.0",

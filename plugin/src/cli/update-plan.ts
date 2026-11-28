@@ -53,6 +53,17 @@ export function resolvePluginChannels(
 }
 
 /**
+ * ISS-5: a beta tag is only advertised when SemVer precedence proves it is
+ * newer than the installed version (stable 0.6.0 outranks 0.6.0-beta.4, so a
+ * stable install never reports the older beta as available; 0.6.1-beta.1 is
+ * newer than 0.6.0 and is advertised).
+ */
+export function shouldAdvertiseBeta(installed: string | null, beta: string | null): boolean {
+  if (!installed || !beta) return false
+  return compareVersions(beta, installed) === 1
+}
+
+/**
  * Channel-aware plugin update state (B23 single source of truth).
  * Distinguishes current / newer-available / older-registry-tag / unknown,
  * plus not-installed for fresh installs (which register the

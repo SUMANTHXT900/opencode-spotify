@@ -7,7 +7,7 @@ npm release process. For the bridge protocol and TUI design see
 
 ## Contents
 
-- [CI: two Windows jobs](#ci-two-windows-jobs)
+- [CI: tiered routing and Windows jobs](#ci-tiered-routing-and-windows-jobs)
 - [Test buckets and accounting](#test-buckets-and-accounting)
 - [Benchmarks](#benchmarks)
 - [Forward compatibility](#forward-compatibility)
@@ -22,30 +22,44 @@ npm release process. For the bridge protocol and TUI design see
 - [Trusted publishing setup](#trusted-publishing-setup)
 - [Repository settings](#repository-settings)
 
-## CI: two Windows jobs
+## CI: tiered routing and Windows jobs
 
-`.github/workflows/ci.yml` runs two parallel `windows-2025` jobs on pull requests,
-pushes to `main`, manual dispatch, and release preparation:
+`.github/workflows/ci.yml` routes every run through an ubuntu-latest `changes`
+gate (~5s, pure Node, zero third-party actions) before any Windows work:
 
-| Job | Mandatory verification |
-|---|---|
-| Static checks and unit tests | Locked install, actionlint, release and compatibility policy tests, typecheck, test accounting, bridge syntax, high/critical dependency audit, Node tests |
-| Rendering and package verification | Locked install, Bun-native rendering and state, persistent VT, one isolated package build/install/verification |
+| Tier | What changed | Runner OS | What runs |
+|---|---|---|---|
+| 0 | Docs/repo-meta only (`**.md`, `docs/**`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `.gitignore`, `.gitattributes`, `.editorconfig`) | None | Nothing: `paths-ignore` on `push`/`pull_request` creates no run (0s) |
+| 1 | Workflows/scripts only (`release.yml`, `compatibility.yml`, `.github/scripts/**`) | `ubuntu-latest` only (0 Windows) | Policy tests + actionlint inside the gate (~15s) |
+| 2 | Modified CLI code/tests only (`plugin/src/cli/**`, `cli-*.test.ts`, `beta*.test.ts`, every file status modified) | 1x `windows-2025` | `checks-unit` only (typecheck, build, fast tests) |
+| 3 | Everything else (player/TUI/bridge, `package*.json`, `scripts/**`, added/deleted/renamed CLI files, `ci.yml` itself, ambiguous diffs) | 2x `windows-2025` | Full `checks-unit` + `render-pack` (Bun, VT, verify-package), fail-closed |
 
-Both jobs use reviewed Node 24.12.0 and the lockfile-keyed npm **download** cache
-(`--prefer-offline`); only the native job needs Bun 1.3.14. Each installs its
-own `node_modules` with lifecycle scripts disabled. There is no installed-tree
-handoff. The jobs always report checks, including on docs or workflow-only
-changes, so a path filter cannot leave a required check pending. Repository
-required-check settings have not been verified.
+Routing lives in `.github/scripts/classify-changes.mjs` (pure-Node tiers plus
+the release-dedup check, unit-tested in `classify-changes.test.mjs` and also
+exercised by `checks-unit`). Release dedup: on a plain `push`, the gate runs
+`git tag --points-at HEAD --list 'v[0-9]*.[0-9]*.[0-9]*'`; when a release tag
+already points at `HEAD` the Windows jobs skip green (~5s) and the
+tag-triggered `release.yml` run (`workflow_call`, which always bypasses the
+skip fail-closed, as does `workflow_dispatch`) performs the single
+authoritative Windows pass. Never use `[skip ci]` in release commit messages:
+GitHub would also skip the tag-triggered `release.yml` run.
 
-Two runners keep static feedback independent of the native/package critical path. A
-single runner would save the second checkout and npm install while putting static
-checks on that path. A third runner would repeat setup again. Revisit the choice
-after comparable hosted timings. The static job consolidates the sub-second
-gates into one step (typecheck, bridge syntax, test accounting, release-policy
-tests, compatibility selftest, actionlint with a cached binary) so fewer runner
-slots are held with the same coverage. Tag pushes are never cancelled mid-run
+Both Windows jobs use reviewed Node 24.12.0 and the lockfile-keyed npm
+**download** cache (`--prefer-offline`); only the native job needs Bun 1.3.14.
+Each installs its own `node_modules` with lifecycle scripts disabled. There is
+no installed-tree handoff. Tier 1/2 runs skip Windows jobs by design (skipped
+checks satisfy branch protection); Tier 0 docs-only changes create no run at
+all, so a docs-only PR reports no CI checks. Repository required-check
+settings have not been verified.
+
+Two runners keep static feedback independent of the native/package critical
+path on full Tier 3 runs. A single runner would save the second checkout and
+npm install while putting static checks on that path. A third runner would
+repeat setup again. Revisit the choice after comparable hosted timings. The
+static job consolidates the sub-second gates into one step (typecheck, bridge
+syntax, test accounting, release-policy and classify-changes tests,
+compatibility selftest, actionlint with a cached binary) so fewer runner slots
+are held with the same coverage. Tag pushes are never cancelled mid-run
 (`cancel-in-progress` excludes tags); other non-`main` refs still cancel.
 
 A tag release calls these same gates and uploads the exact verified bytes and
@@ -115,7 +129,7 @@ CI and cannot publish.
 |---|---|---|
 | Engine floors | Node 22.18.0, Bun 1.3.14, committed npm lockfile | Node, Bun, VT and packed consumer; isolated OpenCode 2.3.0 version check |
 | Renderer and SDK | Latest stable OpenTUI Solid with its exact Core dependency; newest Solid compatible with its peer; latest OpenCode SDK | Typecheck, native rendering, VT and packed consumer |
-| Installer and runtimes | Latest stable Node and Bun, compatible Ink/React/React types and Ink UI | Typecheck, Node/Ink tests and packed consumer on the new runtimes |
+| Installer and runtimes | Latest stable Node and Bun | Typecheck, Node CLI tests and packed consumer on the new runtimes |
 
 Candidate installs and lockfiles live in scratch copies. The workflow reports
 versions, audit decisions, and gate results; a failed candidate calls for review,
@@ -138,14 +152,9 @@ beta.2's installed plugin scope.
 | `@opentui/core` | `0.9.0` (runtime only) | Native renderer. Update in the same change as Solid integration; run Windows rendering, VT, and packed TUI. |
 | `@opentui/solid` | `0.9.0` (runtime only) | JSX transform and reconciler. Its exact Core dependency must match the direct Core pin. |
 | `solid-js` | `1.9.19` (runtime only) | Renderer peer `^1.9.12`; Solid 2 is outside it. Validate upgrades alongside the renderer. |
-| `ink` | `~7.1.1` | Installer shell, React and reconciler peers. Test interactions and snapshots before advancing the minor/major. |
-| `react` | `~19.2.9` | Keep the tested 19.2 line for Ink 7 and matching types. |
-| `@inkjs/ui` | `~2.0.0` | Progress and theme widgets. Check Ink peer support, narrow and plain output. |
 | `ws` | `^8.23.0` | Server WebSocket; same major. Check bridge authentication, protocol and audit. |
 | `@types/node` | `^24.0.0` | Reviewed CI type surface. Run real Node 22.18.0 probes to catch use of newer APIs. |
-| `@types/react` | `~19.2.0` | Keep types on React's corresponding minor; npm lock currently resolves 19.2.18. |
 | `@types/ws` | `^8.18.2` | Types for WebSocket 8. |
-| `ink-testing-library` | `4.0.0` | Snapshot and input harness; review changes to the harness alongside Ink. |
 | `typescript` | `^5.9.0` | Build and typecheck; renderer's `bun-ffi-structs` requires compiler major 5. |
 
 The forward-compatibility workflow exercises a small group of coordinated candidates
@@ -707,12 +716,13 @@ Push a version tag and the workflow publishes exactly what CI verified:
    rechecks both digests plus proof source/run/repository binding, performs a
    single `npm view opencode-spotify --json` read (fail closed on duplicate
    version, strict-SemVer dist-tag monotonicity preflight), publishes the exact
-   downloaded bytes with `--provenance`, immediately creates/updates the GitHub
-   Release for the tag with the verified `.tgz`/`.sha256`/`.integrity` attached
-   (`--prerelease` for beta), and only then verifies registry integrity and the
-   intended tag with poll-with-backoff (a hash mismatch fails closed; persistent
-   404/empty from slow CDN indexing warns but stays green, since `npm publish`
-   already succeeded). There is no rebuild between verification and publication.
+   downloaded bytes with `--provenance`, then immediately creates/updates the
+   GitHub Release for the tag with the verified `.tgz`/`.sha256`/`.integrity`
+   attached (`--prerelease` for beta) and finishes green. There is no
+   post-publish registry polling step (ISS-3): npm's public read CDN is
+   eventually consistent, while provenance plus the preflight already enforce
+   digest and dist-tag correctness. There is no rebuild between verification
+   and publication.
 
 Run the developer physical QA in [RELEASE_QA.md](RELEASE_QA.md) against the
 tagged commit (or the release-candidate tarball from the tag run) before

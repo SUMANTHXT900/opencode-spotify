@@ -87,13 +87,14 @@ The plan covers global registration, bridge files/credentials, port `18765`,
 Spicetify handling (below), the Marketplace install (below), and `spicetify
 apply` — which stays a separate consent even after `--yes` approves the bridge
 files. Re-running `setup` on an existing installation opens the maintenance
-menu — Update to latest (only when an update is genuinely achievable), Repair
+menu — Update (only when an update is genuinely achievable), Repair
 installation, Uninstall, Exit — plus a switch entry when the registration is a
 local development path. `--non-interactive` never prompts;
 it prints the explicit `update` / `repair` / `uninstall` commands instead.
 
-On an interactive TTY the installer uses an inline Ink dashboard; `--plain` /
-`--no-ink`, non-TTY output, `CI`, `TERM=dumb`, or
+On an interactive TTY the installer shows a classic sequential text menu with
+line-by-line progress output; `--plain` / `--no-ink`, non-TTY output, `CI`,
+`TERM=dumb`, or
 `OPENCODE_SPOTIFY_UI=plain` select deterministic plain output (`status` and
 `doctor` additionally accept `--json` for a single parseable document). The first Ctrl+C
 requests cooperative cancellation (protected steps finish, then the run stops with
@@ -253,7 +254,7 @@ npx opencode-spotify uninstall --dry-run
 npx opencode-spotify uninstall
 ```
 
-- **Plugin-only (default):** removes the global registration and the owned bridge.
+- **Plugin-only (default):** removes the global registration and the internal bridge.
   Credentials and backups are kept so a reinstall reuses the same secret. Dry-run
   prompts for nothing and claims nothing.
 - **Complete permanent removal:** additionally deletes credentials and owner-safe

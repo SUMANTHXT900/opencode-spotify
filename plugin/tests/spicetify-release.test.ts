@@ -4,9 +4,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  clearSpicetifyRedirectCacheForTests,
+  parseRepoTagRedirect,
   parseStableVersion,
   releaseArchToken,
+  resolveRepoLatestTagViaRedirect,
   resolveSpicetifyRelease,
+  SPICETIFY_LATEST_PAGE_URL,
   spicetifyReleaseAsset,
   windowsAssetName,
 } from "../src/cli/spicetify-release.ts";
@@ -42,8 +46,10 @@ test("parseStableVersion is strict: optional v, no prerelease/build/leading zero
   assert.equal(parseStableVersion(999), null);
 });
 
-test("resolveSpicetifyRelease accepts a future stable release and sends the pinned GitHub headers", async () => {
+test("resolveSpicetifyRelease tries the quota-free redirect first, then the API with pinned headers", async () => {
   const { fetcher, calls } = scriptedFetcher([
+    // Redirect probe: not a redirect (no Location) so the API fallback runs.
+    new Response("", { status: 404 }),
     releaseResponse({ version: FUTURE_VERSION, archs: ["x64", "arm64"] }),
   ]);
   const result = await resolveSpicetifyRelease({
@@ -62,9 +68,13 @@ test("resolveSpicetifyRelease accepts a future stable release and sends the pinn
   assert.equal(result.release.fetchedAt, 1_800_000_000_000);
   assert.equal(result.release.assets.length, 2);
 
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0]!.url, "https://api.github.com/repos/spicetify/cli/releases/latest");
-  const init = calls[0]!.init!;
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.url, "https://github.com/spicetify/cli/releases/latest");
+  const headInit = calls[0]!.init!;
+  assert.equal(headInit.method, "HEAD");
+  assert.equal(headInit.redirect, "manual");
+  assert.equal(calls[1]!.url, "https://api.github.com/repos/spicetify/cli/releases/latest");
+  const init = calls[1]!.init!;
   assert.equal(init.redirect, "error");
   assert.equal(init.method, "GET");
   assert.ok(init.signal, "a 12s timeout signal is always attached");
@@ -266,4 +276,121 @@ test("architecture mapping and fixture helpers do not invent a version", () => {
   assert.equal(futureRelease().version, FUTURE_VERSION);
   assert.equal(futureRelease({ version: NEWER_VERSION }).version, NEWER_VERSION);
   assert.equal(windowsAsset("9.9.9", "x32").name, "spicetify-9.9.9-windows-x32.zip");
+});
+
+// ---------------------------------------------------------------------------
+// Quota-free redirect-first resolution (no api.github.com 403 rate limits)
+// ---------------------------------------------------------------------------
+
+function redirectResponse(location: string, status = 302): Response {
+  return new Response(null, { status, headers: { location } });
+}
+
+test("redirect extraction validates the host, path, and stable tag strictly", () => {
+  const good = parseRepoTagRedirect("https://github.com/spicetify/cli/releases/tag/v2.46.7", "spicetify/cli");
+  assert.deepEqual(good, { version: "2.46.7", tag: "v2.46.7" });
+
+  assert.deepEqual(
+    parseRepoTagRedirect("https://github.com/spicetify/cli/releases/tag/v2.46.7/", "spicetify/cli"),
+    { version: "2.46.7", tag: "v2.46.7" },
+  );
+
+  // Untrusted hosts, schemes, and shapes are rejected fail-closed.
+  assert.equal(parseRepoTagRedirect("https://evil.example.com/spicetify/cli/releases/tag/v2.46.7", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("https://github.com.evil.example/spicetify/cli/releases/tag/v2.46.7", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("http://github.com/spicetify/cli/releases/tag/v2.46.7", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("https://github.com/spicetify/cli/releases/tag/v2.46.7?x=1", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("https://github.com/other/repo/releases/tag/v2.46.7", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("https://github.com/spicetify/cli/releases/latest", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("https://github.com/spicetify/cli/releases/tag/v2.46.7-rc.1", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("https://github.com/spicetify/cli/releases/tag/nightly", "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect(null, "spicetify/cli"), null);
+  assert.equal(parseRepoTagRedirect("not a url", "spicetify/cli"), null);
+});
+
+test("a 302 redirect resolves without any api.github.com call", async () => {
+  clearSpicetifyRedirectCacheForTests();
+  const { fetcher, calls } = scriptedFetcher([
+    redirectResponse("https://github.com/spicetify/cli/releases/tag/v2.46.7"),
+  ]);
+  const result = await resolveSpicetifyRelease({
+    fetcher,
+    arch: "x64",
+    requireWindowsAsset: true,
+    now: 1_800_000_000_000,
+  });
+  assert.equal(result.ok, true, result.ok ? "" : `${result.code}: ${result.error}`);
+  if (!result.ok) return;
+  assert.equal(result.release.version, "2.46.7");
+  assert.equal(result.release.tag, "v2.46.7");
+  assert.equal(result.release.source, "github");
+  assert.equal(calls.length, 1, "the API fallback must not run when the redirect answers");
+  assert.equal(calls[0]!.url, SPICETIFY_LATEST_PAGE_URL);
+  assert.equal(calls[0]!.init!.method, "HEAD");
+  assert.equal(calls[0]!.init!.redirect, "manual");
+  const asset = spicetifyReleaseAsset(result.release, "x64");
+  assert.equal(asset?.name, "spicetify-2.46.7-windows-x64.zip");
+  assert.match(asset?.url ?? "", /^https:\/\/github\.com\/spicetify\/cli\/releases\/download\//);
+  clearSpicetifyRedirectCacheForTests();
+});
+
+test("HEAD rejection falls back to GET, and untrusted redirects fall back to the API", async () => {
+  clearSpicetifyRedirectCacheForTests();
+  // 405 on HEAD -> GET returns the redirect.
+  const { fetcher, calls } = scriptedFetcher([
+    new Response(null, { status: 405 }),
+    redirectResponse("https://github.com/spicetify/cli/releases/tag/v2.46.7"),
+  ]);
+  const viaGet = await resolveSpicetifyRelease({ fetcher, arch: "x64", requireWindowsAsset: true });
+  assert.equal(viaGet.ok, true, viaGet.ok ? "" : `${viaGet.code}: ${viaGet.error}`);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.init!.method, "HEAD");
+  assert.equal(calls[1]!.init!.method, "GET");
+  clearSpicetifyRedirectCacheForTests();
+
+  // Untrusted redirect host: the API fallback decides, with its own validation.
+  const evil = scriptedFetcher([
+    redirectResponse("https://evil.example.com/spicetify/cli/releases/tag/v9.9.9"),
+    releaseResponse({ version: FUTURE_VERSION, archs: ["x64"] }),
+  ]);
+  const fallback = await resolveSpicetifyRelease({
+    fetcher: evil.fetcher,
+    arch: "x64",
+    requireWindowsAsset: true,
+  });
+  assert.equal(fallback.ok, true, fallback.ok ? "" : `${fallback.code}: ${fallback.error}`);
+  if (fallback.ok) assert.equal(fallback.release.version, FUTURE_VERSION);
+  assert.equal(evil.calls.length, 2);
+  assert.match(evil.calls[1]!.url, /api\.github\.com/);
+  clearSpicetifyRedirectCacheForTests();
+});
+
+test("a redirect-resolved version is reused within the run without fetching twice", async () => {
+  clearSpicetifyRedirectCacheForTests();
+  const first = scriptedFetcher([
+    redirectResponse("https://github.com/spicetify/cli/releases/tag/v2.46.7"),
+  ]);
+  const one = await resolveSpicetifyRelease({ fetcher: first.fetcher, arch: "x64" });
+  assert.equal(one.ok, true);
+  assert.equal(first.calls.length, 1);
+
+  // Second resolution with a fetcher that must never run still succeeds.
+  const two = await resolveSpicetifyRelease({
+    fetcher: (async () => { throw new Error("must not fetch twice"); }) as typeof fetch,
+    arch: "x64",
+  });
+  assert.equal(two.ok, true, two.ok ? "" : `${two.code}: ${two.error}`);
+  if (two.ok) assert.equal(two.release.version, "2.46.7");
+  clearSpicetifyRedirectCacheForTests();
+});
+
+test("a below-minimum redirect version is refused before approval", async () => {
+  clearSpicetifyRedirectCacheForTests();
+  const { fetcher } = scriptedFetcher([
+    redirectResponse("https://github.com/spicetify/cli/releases/tag/v1.0.0"),
+  ]);
+  const result = await resolveSpicetifyRelease({ fetcher, arch: "x64", requireWindowsAsset: true });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.code, "E_RELEASE_UNSUPPORTED");
+  clearSpicetifyRedirectCacheForTests();
 });

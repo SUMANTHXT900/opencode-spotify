@@ -2,7 +2,9 @@ import { parseArgs, helpText } from "./args.ts"
 import { detectEnvironment } from "./detect.ts"
 import { createRuntime } from "./runtime.ts"
 import { createPrompter, createUi } from "./ui.ts"
-import { createPlainPresentation, createUiIo, shouldUseInk } from "./ui-mode.ts"
+import { createPlainPresentation } from "./ui-mode.ts"
+import { buildTopMenu, hasExplicitCommand, type TopMenuState } from "./ui/menu.ts"
+import { formatTopLevelFailure } from "./ui/format.ts"
 import { packageVersion, githubLatest, npmLatest } from "./versions.ts"
 import { createCancelToken } from "./cancel.ts"
 import { createChildRegistry } from "./children.ts"
@@ -14,7 +16,6 @@ import {
 import type { InstallerLock } from "./lock.ts"
 import type {
   CliOptions,
-  InstallerSnapshot,
   Logger,
   OperationContext,
   Presentation,
@@ -73,6 +74,64 @@ function restoreTerminal(stream: NodeJS.WriteStream = process.stdout, json = fal
   } catch { /* best effort */ }
 }
 
+/**
+ * The classic top-level menu is only offered for a bare invocation
+ * (`npx opencode-spotify` with no command word) on an interactive terminal.
+ * Explicit commands, JSON output, dry runs, pre-approved runs (`--yes`),
+ * and non-interactive streams keep the direct behavior: bare means setup.
+ */
+function shouldShowTopMenu(options: CliOptions, stdinTTY: boolean): boolean {
+  if (options.nonInteractive || options.json || options.dryRun || options.yes) return false
+  return stdinTTY
+}
+
+function menuState(ctx: OperationContext): TopMenuState {
+  const detection = ctx.detection
+  return {
+    installerVersion: ctx.installerVersion,
+    windows: detection.windows,
+    windowsVersion: detection.windowsVersion,
+    arch: detection.arch,
+    node: detection.node,
+    openCodeVersion: detection.opencode.version,
+    pluginInstalled: ctx.versions.plugin.installed ?? detection.opencode.plugin.version,
+    pluginLatest: ctx.versions.plugin.latest,
+    pluginLatestBeta: ctx.versions.plugin.latestBeta ?? null,
+    pluginLocal: detection.opencode.plugin.local,
+    pluginState: detection.opencode.plugin.state ?? (detection.opencode.plugin.registered ? "registered" : "absent"),
+    spicetifyInstalled: detection.spicetify.version,
+    spicetifyLatest: ctx.versions.spicetify.latest,
+  }
+}
+
+/**
+ * Bare-invocation classic menu. Prints the 2-line header plus the
+ * environment summary, then either the fresh-install menu
+ * (Install OpenCode Spotify / Check status / Exit) or the existing-install
+ * status plus the 4-item menu
+ * (Update / Repair installation / Uninstall / Exit). Sequential
+ * line-by-line output only: no repaints, no clipping.
+ */
+export async function runTopMenu(ctx: OperationContext): Promise<number> {  const menu = buildTopMenu(menuState(ctx))
+  // main() already printed the single banner header; the menu adds only the
+  // environment summary plus current status lines, then the choices.
+  ctx.ui.line(menu.envSummary)
+  for (const line of menu.statusLines) ctx.ui.line(line)
+  const labels = menu.choices.map((choice) => ({ label: choice.label, value: choice.value }))
+  const selected = await ctx.prompt.choose("Select an option:", labels)
+  if (ctx.cancel.requested) return 130
+  // A closed prompt (Ctrl+C / EOF) exits cleanly without changes.
+  if (!selected || selected === "exit") return 0
+  switch (selected) {
+    case "install": return runSetup(ctx)
+    case "status": return runStatus(ctx)
+    case "update": return runUpdate(ctx)
+    case "repair": return runRepair(ctx)
+    case "uninstall": return runUninstall(ctx)
+    default: return 0
+  }
+}
+
 export async function main(argv: string[], dependencies: MainDependencies = {}): Promise<number> {
   const version = packageVersion(import.meta.url)
   const parsed = parseArgs(argv)
@@ -101,36 +160,16 @@ export async function main(argv: string[], dependencies: MainDependencies = {}):
   const cancel = createCancelToken()
   const children = createChildRegistry()
   const runtime = dependencies.runtime ?? createRuntime({ children, cancel })
-  // Presentation selection: JSON/plain never touch Ink. TTY interactive tries
-  // Ink via dynamic import, falling back to plain on any failure.
+  // UX-1: the CLI is pure classic sequential text. There is no Ink/React
+  // presentation anymore: every run uses the plain presentation (numbered
+  // readline prompts + line-by-line output), which never repaints, never
+  // leaves ghost frames, and never clips errors with `...`.
   let presentation: Presentation | undefined
   let ui: Ui
   let prompt: Prompter
-  let inkStore: import("./types.ts").InstallerStore | undefined
   if (dependencies.ui ?? dependencies.prompt) {
     ui = dependencies.ui ?? createUi(log, { color: options.color, json: options.json })
     prompt = dependencies.prompt ?? createPrompter(log)
-  } else if (shouldUseInk(options, createUiIo())) {
-    try {
-      const inkModule = await import("./ui/ink.ts")
-      const { createInstallerStore, createInstallerSnapshot } = await import("./state.ts")
-      const store = createInstallerStore(createInstallerSnapshot({
-        command: options.command,
-        mode: "ink",
-        version,
-        windows: runtime.platform === "win32",
-        startedAt: runtime.now(),
-      }))
-      inkStore = store
-      presentation = await inkModule.createInkPresentation(store, { color: options.color ?? true, cancel })
-      ui = presentation.ui
-      prompt = presentation.prompt
-    } catch (error) {
-      if (options.verbose) log.err(`Ink UI unavailable; using plain output: ${error instanceof Error ? error.message : "unknown error"}`)
-      presentation = createPlainPresentation(log, { color: options.color, json: options.json })
-      ui = presentation.ui
-      prompt = presentation.prompt
-    }
   } else {
     presentation = createPlainPresentation(log, { color: options.color, json: options.json })
     ui = presentation.ui
@@ -176,7 +215,11 @@ export async function main(argv: string[], dependencies: MainDependencies = {}):
     // Mutating commands hold the installer lock before the first detection,
     // so the pre-operation detection runs once (not twice: before + after the
     // acquire). Read-only commands never touch the lock.
-    const mutating = MUTATING_COMMANDS.has(options.command) && !options.dryRun
+    const explicit = hasExplicitCommand(argv)
+    const bareMenu = !explicit && shouldShowTopMenu(options, !!process.stdin.isTTY)
+    // The classic menu can dispatch to a mutating command, so the lock must
+    // be held before detection whenever the menu may run.
+    const mutating = (MUTATING_COMMANDS.has(options.command) && !options.dryRun) || bareMenu
     if (mutating) {
       lock = dependencies.lock ?? await acquireInstallerLock({ command: options.command })
       await lock.assertHeld()
@@ -202,11 +245,6 @@ export async function main(argv: string[], dependencies: MainDependencies = {}):
       versions.spicetify.latest = spicetify.latest
       versions.spicetify.error = spicetify.error
     }
-    if (inkStore) {
-      inkStore.dispatch({ type: "detection", detection, at: runtime.now() })
-      inkStore.dispatch({ type: "versions", plugin: versions.plugin, spicetify: versions.spicetify, at: runtime.now() })
-      inkStore.dispatch({ type: "phase", phase: "detect", label: "Detected", at: runtime.now() })
-    }
     // Snapshot detection AFTER the registry queries but BEFORE any mutation.
     // The lock is already held for mutating commands, so no second detection
     // is needed: the first detection is the pre-operation state.
@@ -217,28 +255,14 @@ export async function main(argv: string[], dependencies: MainDependencies = {}):
     }
     const run = async () => {
       if (cancel.requested) return 130
-      const code = await execute(options.command, ctx)
-      if (inkStore) {
-        // Final snapshot before the result: prefer the post-run detection the
-        // workflow already refreshed (no extra pass); otherwise take one fresh
-        // pass for mutating commands. Read-only commands reuse the pre-run
-        // detection (nothing could have changed; zero extra commands).
-        try {
-          const finalDetection = ctx.detection !== detection
-            ? ctx.detection
-            : mutating ? await detectEnvironment(runtime) : detection
-          inkStore.dispatch({ type: "detection", detection: finalDetection, at: runtime.now() })
-        } catch { /* best effort; the pre-run state stays visible */ }
-        inkStore.dispatch({ type: "result", code, at: runtime.now() })
-      }
-      return code
+      if (bareMenu) return runTopMenu(ctx)
+      return execute(options.command, ctx)
     }
     const code = await run()
     // A real failure/confirmation-required code always wins over cancellation.
     if (code !== 0) return code
     if (cancel.requested) return 130
-    const inkCode = (presentation as unknown as { exitCode?: () => number | undefined } | undefined)?.exitCode?.()
-    return inkCode ?? code
+    return code
   } catch (error) {
     if (error instanceof InstallerLockBusyError) {
       log.err(`Error: ${error.message}`)
@@ -249,10 +273,9 @@ export async function main(argv: string[], dependencies: MainDependencies = {}):
       log.err(`Error: ${error.message}`)
       return 1
     }
-    const message = error instanceof Error ? error.message : "Installer failed"
-    // Never include credential values or full child command lines here.
-    log.err(`Error: ${sanitize(message)}`)
-    if (options.verbose && error instanceof Error && error.stack) log.err(error.stack)
+    // UX-1: failures halt cleanly with an explicit marker, the full
+    // unwrapped error (never truncated), and a recovery hint.
+    for (const line of formatTopLevelFailure(error, { verbose: options.verbose })) log.err(line)
     return 1
   } finally {
     if (forceTimer) clearTimeout(forceTimer)
@@ -272,12 +295,4 @@ export async function main(argv: string[], dependencies: MainDependencies = {}):
     }
     restoreTerminal(process.stdout, options.json)
   }
-}
-
-/** Local redaction for unexpected top-level errors. */
-function sanitize(message: string): string {
-  return message
-    .replace(/\b[a-f0-9]{32,}\b/gi, "[redacted]")
-    .replace(/\b(secret|token|password|credential|authorization)\s*[:=]\s*\S+/gi, "$1=[redacted]")
-    .slice(0, 400)
 }

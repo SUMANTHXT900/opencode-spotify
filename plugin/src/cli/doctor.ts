@@ -326,9 +326,12 @@ export async function doctorChecks(ctx: OperationContext): Promise<DoctorCheck[]
     d.spicetify.available ? `Spicetify ${d.spicetify.version ?? "version unknown"} at ${d.spicetify.path}` : "Spicetify not installed",
     d.spicetify.available ? undefined : "Run `npx opencode-spotify setup` (official installer) and follow the Spicetify installation step, or install it from spicetify.app and re-run setup.")
   if (d.spicetify.available) {
-    add("spicetify-version", isAtLeast(d.spicetify.version, MIN_SPICETIFY) === false ? "warn" : "ok",
+    // UX-1: an unknown version must never render a healthy checkmark. Only a
+    // proven `>= minimum` comparison is ok; null (unparseable) warns.
+    const spicetifyVersionOk = isAtLeast(d.spicetify.version, MIN_SPICETIFY) === true
+    add("spicetify-version", spicetifyVersionOk ? "ok" : "warn",
       `Spicetify ${d.spicetify.version ?? "version unknown"}; minimum ${MIN_SPICETIFY}`,
-      isAtLeast(d.spicetify.version, MIN_SPICETIFY) === false ? "Run `npx opencode-spotify update` (official installer)." : undefined)
+      spicetifyVersionOk ? undefined : "Run `npx opencode-spotify update` (official installer).")
     // Legacy manager copies are never updated by hand-mixing package managers:
     // the official installer is the single supported route forward.
     if (d.spicetify.owner === "winget" || d.spicetify.owner === "scoop" || d.spicetify.owner === "choco") {

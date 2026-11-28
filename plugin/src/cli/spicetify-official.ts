@@ -1809,6 +1809,27 @@ async function runOfficialFlow(
     );
   }
 
+  // ISS-1: the official installer only lays down %LOCALAPPDATA%\spicetify.
+  // Initialize %APPDATA%\spicetify (config-xpui.ini, Extensions/, Backup/)
+  // before any bridge install/registration. A failure halts here with the
+  // full unwrapped error; success is never claimed on an uninitialized state.
+  if (isCancelled(options.cancel)) {
+    return cancelledResult(`The operation was cancelled before Spicetify state initialization; success is not claimed. ${remains()}`);
+  }
+  progress("Initializing Spicetify state (%APPDATA%\\spicetify).");
+  const stateInit = await ensureSpicetifyFirstRun(runtime, officialSpicetifyExe(runtime), {
+    ...(options.cancel ? { cancel: options.cancel } : {}),
+  });
+  if (stateInit.cancelled || isCancelled(options.cancel)) {
+    return cancelledResult(`The operation was cancelled during Spicetify state initialization; success is not claimed. ${remains()}`);
+  }
+  if (stateInit.code !== 0 || !stateInit.initialized) {
+    return failed(
+      "E_STATE_INIT",
+      `${stateInit.error ?? "Spicetify state initialization failed"}; success is not claimed. ${remains()}`,
+    );
+  }
+
   // Best-effort post-check. A newer stable release does not invalidate the
   // approved target; it is reported without retroactively calling it latest.
   let newer: string | null = null;
@@ -1970,3 +1991,185 @@ export async function upgradeSpicetify(
 }
 
 export { OFFICIAL_INSTALLER_DOCS_URL as OFFICIAL_DOCS_URL, SPICETIFY_RELEASES_URL };
+
+// ---------------------------------------------------------------------------
+// ISS-1: clean-slate state initialization + full unwrapped failure detail.
+// ---------------------------------------------------------------------------
+
+/** Redact secret-looking tokens without truncating: failures stay unwrapped. */
+export function redactSecrets(value: string): string {
+  return value
+    .replace(/\/\/[^\s:]+:_authToken=\S+/gi, "[redacted]")
+    .replace(/\b[a-f0-9]{64}\b/gi, "[redacted-secret]")
+    .replace(/\b[a-f0-9]{32,}\b/gi, "[redacted]")
+    .replace(/\b(secret|token|password|credential|authorization|api[_-]?key)\s*[:=]\s*\S+/gi, "$1=[redacted]");
+}
+
+export interface FullFailureInput {
+  /** Human step label, e.g. "Bridge install failed". */
+  step: string;
+  /** Failing executable or script path. */
+  file: string;
+  /** argv (without the executable) for reproduction. */
+  args?: string[];
+  result: CommandResult;
+  /** Actionable recovery hint shown after the raw output. */
+  hint?: string;
+}
+
+/**
+ * ISS-1: full, unwrapped failure detail. Every step failure halts with the
+ * message, exit code, complete stdout/stderr, failing file path and a
+ * recovery hint — never a truncated one-line label.
+ */
+export function fullStepFailure(input: FullFailureInput): string {
+  const { step, file, args, result, hint } = input;
+  const lines = [step];
+  const command = args?.length ? `${file} ${args.join(" ")}` : file;
+  lines.push(`command: ${command}`);
+  lines.push(`exit code: ${result.code}${result.timedOut ? " (timed out)" : ""}${result.cancelled ? " (cancelled)" : ""}`);
+  if (result.error) lines.push(`message: ${redactSecrets(result.error)}`);
+  const stdout = (result.stdout ?? "").trim();
+  const stderr = (result.stderr ?? "").trim();
+  lines.push(`stdout: ${stdout ? redactSecrets(stdout) : "(empty)"}`);
+  lines.push(`stderr: ${stderr ? redactSecrets(stderr) : "(empty)"}`);
+  lines.push(`path: ${file}`);
+  if (hint) lines.push(`recovery: ${hint}`);
+  return lines.join("\n");
+}
+
+export interface SpicetifyStatePaths {
+  stateDir: string;
+  configPath: string;
+  extensionsDir: string;
+  backupDir: string;
+}
+
+/** %APPDATA%\spicetify layout created on Spicetify's first run. */
+export function spicetifyFirstRunPaths(runtime: Runtime): SpicetifyStatePaths {
+  const stateDir = officialSpicetifyStateDir(runtime);
+  return {
+    stateDir,
+    configPath: join(stateDir, "config-xpui.ini"),
+    extensionsDir: join(stateDir, "Extensions"),
+    backupDir: join(stateDir, "Backup"),
+  };
+}
+
+function statePathPresent(runtime: Runtime, path: string): boolean {
+  try {
+    return runtime.exists(path);
+  } catch {
+    return false;
+  }
+}
+
+export interface FirstRunInitOptions {
+  timeoutMs?: number;
+  cancel?: CancelToken;
+}
+
+async function resolveStateExe(runtime: Runtime, exe?: string | null): Promise<string | null> {
+  if (exe) return exe;
+  try {
+    const found = await runtime.which("spicetify");
+    if (found) return found;
+  } catch {
+    // Fall through to the canonical install location.
+  }
+  try {
+    const local = officialSpicetifyExe(runtime);
+    if (runtime.isFile(local)) return local;
+  } catch {
+    // No usable executable.
+  }
+  return null;
+}
+
+/**
+ * ISS-1: the official installer only places spicetify.exe under
+ * %LOCALAPPDATA%\spicetify; %APPDATA%\spicetify (config-xpui.ini,
+ * Extensions/, Backup/) is created on Spicetify's first run. When the config
+ * is already present the state counts as initialized and nothing runs.
+ * Otherwise invoke the first-run init (`spicetify` with no args, falling back
+ * to `spicetify config`) BEFORE any bridge install/registration, then verify
+ * the config exists. Data dirs are created best-effort afterwards.
+ * Any failure halts with the full unwrapped error.
+ */
+export async function ensureSpicetifyFirstRun(
+  runtime: Runtime,
+  exe?: string | null,
+  options: FirstRunInitOptions = {},
+): Promise<CommandResult & { initialized: boolean }> {
+  const paths = spicetifyFirstRunPaths(runtime);
+  if (statePathPresent(runtime, paths.configPath)) {
+    return { code: 0, stdout: `Spicetify state already initialized at ${paths.stateDir}.`, stderr: "", initialized: true };
+  }
+  const target = await resolveStateExe(runtime, exe);
+  if (!target) {
+    return {
+      code: 1,
+      stdout: "",
+      stderr: "",
+      initialized: false,
+      error: fullStepFailure({
+        step: "Spicetify first-run initialization failed: no Spicetify executable was found.",
+        file: officialSpicetifyExe(runtime),
+        result: { code: 1, stdout: "", stderr: "" },
+        hint: "Install Spicetify with the pinned official installer, then re-run setup.",
+      }),
+    };
+  }
+  if (options.cancel?.requested) {
+    return { code: 130, stdout: "", stderr: "", cancelled: true, initialized: false, error: "Cancelled by the user." };
+  }
+  const timeoutMs = options.timeoutMs ?? OPERATION_TIMEOUTS.spicetifyInspect;
+  let first: CommandResult;
+  try {
+    first = await runtime.run(target, [], { timeoutMs });
+  } catch (error) {
+    first = { code: 1, stdout: "", stderr: "", error: error instanceof Error ? error.message : "first-run init failed" };
+  }
+  let second: CommandResult | null = null;
+  if (first.code !== 0 && !first.cancelled) {
+    try {
+      second = await runtime.run(target, ["config"], { timeoutMs });
+    } catch (error) {
+      second = { code: 1, stdout: "", stderr: "", error: error instanceof Error ? error.message : "config probe failed" };
+    }
+  }
+  const probe = second ?? first;
+  if (probe.cancelled) {
+    return { ...probe, initialized: false };
+  }
+  // Data dirs are plain filesystem state; create them directly so the bridge
+  // installer never fails against an uninitialized directory.
+  for (const dir of [paths.extensionsDir, paths.backupDir]) {
+    if (!statePathPresent(runtime, dir)) {
+      try {
+        runtime.mkdir(dir);
+      } catch {
+        // Verification below decides.
+      }
+    }
+  }
+  if (statePathPresent(runtime, paths.configPath)) {
+    return { code: 0, stdout: `Spicetify state initialized at ${paths.stateDir}.`, stderr: probe.stderr ?? "", initialized: true };
+  }
+  const detail = second && second.code !== 0 && first.code !== 0
+    ? `first run (exit ${first.code}) and \`spicetify config\` (exit ${second.code}) both failed`
+    : `Spicetify did not create ${paths.configPath}`;
+  return {
+    code: probe.code !== 0 ? probe.code : 1,
+    stdout: [first.stdout, second?.stdout].filter(Boolean).join("\n"),
+    stderr: [first.stderr, second?.stderr].filter(Boolean).join("\n"),
+    initialized: false,
+    error: fullStepFailure({
+      step: `Spicetify first-run initialization failed: ${detail}.`,
+      file: target,
+      args: second ? ["config"] : [],
+      result: probe,
+      hint: `Run \`${target}\` once manually so %APPDATA%\\spicetify is created (config-xpui.ini, Extensions/, Backup/), then re-run setup.`,
+    }),
+  };
+}

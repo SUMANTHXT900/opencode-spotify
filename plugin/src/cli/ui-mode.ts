@@ -142,7 +142,7 @@ export function createPlainReporter(ui: Ui, silent = false): ProgressReporter {
         ui.section(event.title)
         event.steps.forEach((step, index) => {
           descriptions.set(step.id, step.description)
-          ui.bullet(`${index + 1}. ${step.description}${step.mutates ? "" : " (verification only)"}`)
+          ui.bullet(`[${index + 1}/${event.steps.length}] ${step.description}${step.mutates ? "" : " (verification only)"}`)
         })
         break
       case "step": {

@@ -133,10 +133,7 @@ test("createPlainPresentation.ui preserves createUi plain output exactly", async
 
   assert.deepEqual(wrappedLog.lines, direct.lines)
   assert.deepEqual(wrappedLog.lines, [
-    "",
-    "  OpenCode Spotify",
-    "  Installer v1.2.3 - Windows",
-    "",
+    "OpenCode Spotify v1.2.3 (Windows)",
     "Title",
     "",
     "Section",

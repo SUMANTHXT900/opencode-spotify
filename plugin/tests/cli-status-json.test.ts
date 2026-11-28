@@ -194,7 +194,7 @@ test("dependency inspection is read-only and distinguishes missing packages from
   const runtime = fakeRuntime()
   const manifestPath = fileURLToPath(new URL("../package.json", import.meta.url))
   const root = dirname(manifestPath)
-  const names = ["@inkjs/ui", "@opencode/plugin", "@opentui/core", "@opentui/solid", "ink", "react", "solid-js", "ws"]
+  const names = ["@opencode/plugin", "@opentui/core", "@opentui/solid", "solid-js", "ws"]
   const installed = new Map<string, string>()
   for (const name of names) installed.set(join(root, "node_modules", name, "package.json"), "1.0.0")
   runtime.readText = (path: string) => {
@@ -213,7 +213,7 @@ test("dependency inspection is read-only and distinguishes missing packages from
   assert.equal(healthy.dependencies.status, "ok")
   assert.deepEqual(healthy.dependencies.missing, [])
   assert.ok(healthy.dependencies.checks.every((check) => check.status === "ok"))
-  for (const name of ["ink", "react", "@inkjs/ui"]) {
+  for (const name of ["@opencode/plugin", "solid-js"]) {
     const check = healthy.dependencies.checks.find((entry) => entry.name === name)
     assert.ok(check, `diagnostic dependency ${name} missing from the checks`)
     assert.equal(check?.declared, "1.0.0")
@@ -345,6 +345,76 @@ test("status text separates registration from runtime and points at the official
   assert.match(text, /registration does not prove a live connection/i)
   assert.doesNotMatch(text, /playback (?:was|is|has been) verified/i)
   assert.doesNotMatch(text, /winget\s+(?:install|upgrade)/i)
+})
+
+// ---------------------------------------------------------------------------
+// UX-1: unified single-product wording; internals only in doctor/--verbose.
+// ---------------------------------------------------------------------------
+
+test("status text speaks only OpenCode Spotify and hides internals without --verbose", async () => {
+  const runtime = fakeRuntime()
+  const ui = fakeUi()
+  const ctx = context(runtime, ui, fakePrompt(), { command: "status" })
+  ctx.detection = fakeDetection(runtime)
+  assert.equal(await runStatus(ctx), 0)
+  const text = ui.lines.join("\n")
+  assert.match(text, /OpenCode Spotify: /)
+  assert.doesNotMatch(text, /Bridge protocol/)
+  assert.doesNotMatch(text, /Credentials/)
+  assert.doesNotMatch(text, /127\.0\.0\.1:18765/)
+  assert.doesNotMatch(text, /\bPort: /)
+  // The Marketplace and runtime honesty lines stay.
+  assert.match(text, /Marketplace: not installed/)
+  assert.match(text, /Runtime: not probed/i)
+})
+
+test("status text hides a stale beta tag but shows a strictly newer one", async () => {
+  const run = async (installed: string, latestBeta: string) => {
+    const runtime = fakeRuntime()
+    runtime.state.opencode.listVersion = installed
+    const ui = fakeUi()
+    const ctx = context(
+      runtime,
+      ui,
+      fakePrompt(),
+      { command: "status" },
+      { plugin: { latest: installed, latestBeta }, spicetify: { latest: null } },
+    )
+    ctx.detection = fakeDetection(runtime)
+    assert.equal(await runStatus(ctx), 0)
+    return ui.lines.join("\n")
+  }
+  // ISS-5: stable 0.6.0 outranks 0.6.0-beta.4, so the older beta is hidden.
+  assert.doesNotMatch(await run("0.6.0", "0.6.0-beta.4"), /Latest beta/)
+  // A strictly newer beta is still reported.
+  assert.match(await run("0.6.0", "0.6.1-beta.1"), /Latest beta: 0\.6\.1-beta\.1/)
+})
+
+test("status --verbose restores the low-level internals for debugging", async () => {
+  const runtime = fakeRuntime()
+  const ui = fakeUi()
+  const ctx = context(runtime, ui, fakePrompt(), { command: "status", verbose: true })
+  ctx.detection = fakeDetection(runtime)
+  assert.equal(await runStatus(ctx), 0)
+  const text = ui.lines.join("\n")
+  assert.match(text, /Bridge protocol: 2/)
+  assert.match(text, /Credentials: /)
+  assert.match(text, /127\.0\.0\.1:18765/)
+})
+
+test("status text never renders a healthy checkmark for a stale bridge", async () => {
+  const runtime = fakeRuntime()
+  const ui = fakeUi()
+  const ctx = context(runtime, ui, fakePrompt(), { command: "status", verbose: true })
+  const detection = fakeDetection(runtime)
+  ctx.detection = fakeDetection(runtime, {
+    bridge: { ...detection.bridge, registration: "stale" },
+    compatibility: { ...detection.compatibility, bridge: "stale" },
+  })
+  assert.equal(await runStatus(ctx), 0)
+  const text = ui.lines.join("\n")
+  assert.match(text, /registration stale/)
+  assert.doesNotMatch(text, /\[OK\] .*stale/i)
 })
 
 // ---------------------------------------------------------------------------

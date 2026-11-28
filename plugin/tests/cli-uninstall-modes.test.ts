@@ -555,7 +555,7 @@ test("residual-only residuals become failed components instead of a success", as
 
   assert.equal(await runUninstall(ctx, deps), 1, text(ui))
   assert.deepEqual(removed, [])
-  assert.match(text(ui), /Could not remove Owned Spicetify bridge extension/i)
+  assert.match(text(ui), /Could not remove Spotify integration extension/i)
   assert.ok(!/Nothing to remove/i.test(text(ui)))
 })
 
@@ -611,7 +611,7 @@ test("an orphan bridge file is removed even without credentials or registration 
   assert.equal(await runUninstall(ctx, recordingDeps().deps), 0, text(ui))
   assert.ok(commands(runtime).some((call) => call.includes("-Uninstall")), "orphan file removal runs the owned uninstaller")
   assert.match(text(ui), /Deletes exactly:/)
-  assert.match(text(ui), /Owned Spicetify bridge extension/)
+  assert.match(text(ui), /Spotify integration extension/)
 })
 
 test("an orphan bridge file is deleted directly when Spicetify is unavailable", async () => {
@@ -684,7 +684,7 @@ test("L2: plugin-only residuals are remaining work and exit 1, never a clean suc
 
   assert.equal(await runUninstall(ctx, deps), 1, text(ui))
   assert.deepEqual(removed, [])
-  assert.match(text(ui), /Could not remove Owned Spicetify bridge extension/i)
+  assert.match(text(ui), /Could not remove Spotify integration extension/i)
   assert.match(text(ui), /could not be located safely/i)
   assert.ok(!/Nothing to remove/i.test(text(ui)))
   assert.ok(!/Nothing owned by OpenCode Spotify is registered/i.test(text(ui)))
@@ -1531,7 +1531,7 @@ test("H1: cancellation after completed stages lists them instead of claiming no 
   assert.equal(await runUninstall(ctx, recordingDeps().deps), 130, text(ui))
   assert.match(text(ui), /Removed Global OpenCode plugin registration/i)
   assert.match(text(ui), /Completed stages were kept: Global OpenCode plugin registration/i)
-  assert.match(text(ui), /Could not remove Owned Spicetify bridge extension/i)
+  assert.match(text(ui), /Could not remove Spotify integration extension/i)
   assert.ok(!/No steps in this plan were run/i.test(text(ui)), "completed work is never denied")
   assert.equal(ctx.cancel.phase, "partial")
 })

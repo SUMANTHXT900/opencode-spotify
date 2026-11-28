@@ -312,23 +312,23 @@ node "$pkg\bin\opencode-spotify.js" uninstall --yes --non-interactive
       changes nothing.
 - [ ] Interactive `--complete` requires typing `UNINSTALL`; empty input, Back,
       and Escape cancel without mutating.
-- [ ] Complete removal with no validated Spicetify backup preserves Spicetify
-      data and states that the Spotify restore state is unknown.
+- [ ] Complete removal on stock, never-patched Spotify (no Spicetify backup
+      because `apply` never ran) skips the restore and completes cleanly; a
+      patched install with a missing/unverifiable backup stays blocked and
+      deletes nothing.
 - [ ] No new secret-bearing backup is created by uninstall.
 
-### E. Ink UI and plain fallback
+### E. Classic menu UI and plain fallback
 
 - [ ] In a real TTY, `setup`/`status`/`doctor`/`repair`/`update`/`uninstall`
-      render the inline Ink dashboard; no alternate-screen takeover.
-- [ ] The wide colour progress bar is the `@inkjs/ui` `ProgressBar`; narrow or
-      `--no-color` runs use the ASCII bar.
+      print the classic sequential text menu with line-by-line progress; no
+      screen repaints, no ghost frames, no clipped (`…`) output.
 - [ ] `--plain`, `--no-ink`, `--json`, non-TTY, `CI`, `TERM=dumb`, and
       `OPENCODE_SPOTIFY_UI=plain` produce deterministic plain output.
 - [ ] Resize 40×24 and 120×40: rows stay bounded and do not overlap.
 - [ ] Ctrl+C exits 130 and leaves the terminal in cooked mode with the cursor
       visible.
-- [ ] During the official installer the Ink shell is suspended; the console is
-      readable and the shell resumes afterwards.
+- [ ] Unhealthy/stale installs never display a healthy checkmark.
 
 ### F. Engines and packaging
 

@@ -92,19 +92,21 @@ test("existing complete installation enters maintenance and can exit without cha
   assert.equal(mutating(runtime.calls).length, 0)
 })
 
-test("noninteractive setup with missing Spicetify and no mode is refused safely", async () => {
+test("noninteractive setup with missing Spicetify auto-runs the pinned installer (zero prompts)", async () => {
   const runtime = fakeRuntime()
   const ui = fakeUi()
   const ctx = context(runtime, ui, fakePrompt(), { command: "setup", nonInteractive: true, spicetify: "ask" })
   ctx.detection = fakeDetection(runtime, {
     spicetify: { available: false, path: null, version: null, owner: "unknown", configPath: null, extensionsDir: null, bridgeRegistered: false },
   })
+  // No verified target (latest null) so the installer refuses fail-closed;
+  // the key is zero sub-menu prompts and no mutation.
   assert.equal(await runSetup(ctx), 1)
-  assert.ok(ui.lines.some((line) => line.includes("--spicetify=auto")))
+  assert.deepEqual((ctx.prompt as unknown as { asked: string[] }).asked ?? [], [], "seamless never prompts for Spicetify mode")
   assert.equal(mutating(runtime.calls).length, 0)
 })
 
-test("fresh setup registers globally and installs the bridge only after plan approval", async () => {
+test("fresh setup registers globally and installs the bridge seamlessly with auto-apply", async () => {
   const runtime = fakeRuntime()
   runtime.state.opencode.listVersion = null
   runtime.state.bridge.installed = false
@@ -117,7 +119,9 @@ test("fresh setup registers globally and installs the bridge only after plan app
   const commands = runtime.calls.map((call) => `${call.file} ${call.args.join(" ")}`)
   assert.ok(commands.some((command) => command.includes("plugin add opencode-spotify@0.6.0-beta.1")))
   assert.ok(commands.some((command) => command.includes("install-extension.ps1") && (command.includes("-Install") || command.includes("-Repair"))))
-  assert.ok(!commands.some((command) => command.includes("spicetify apply")), "apply requires separate consent")
+  // Seamless auto-apply: a prepared bridge is applied with zero "Apply now?" prompt.
+  assert.ok(commands.some((command) => command.includes("spicetify") && command.includes("apply")), "seamless auto-apply runs spicetify apply")
+  assert.ok(ui.lines.some((line) => /Installed and applied|Final report|Duration/.test(line)), ui.lines.join("\n"))
 })
 
 test("plugin-only update replaces a pinned registration and never touches Spicetify", async () => {
@@ -126,7 +130,9 @@ test("plugin-only update replaces a pinned registration and never touches Spicet
   const ctx = context(runtime, fakeUi(), fakePrompt(), { command: "update", yes: true, nonInteractive: true })
   ctx.detection = fakeDetection(runtime)
   ctx.versions.plugin.latest = "0.6.0-beta.1"
-  ctx.versions.spicetify.latest = "2.47.0"
+  // Seamless auto mode upgrades outdated Spicetify too; keep Spicetify current
+  // here so this stays a plugin-only run.
+  ctx.versions.spicetify.latest = "2.46.7"
   assert.equal(await runUpdate(ctx), 0)
   const commands = runtime.calls.map((call) => `${call.file} ${call.args.join(" ")}`)
   assert.ok(commands.some((command) => command.includes("plugin remove opencode-spotify@0.5.7")))
@@ -248,7 +254,7 @@ test("repair re-registers and repairs only owned components", async () => {
   assert.ok(!commands.some((command) => command.includes("spicetify upgrade")))
 })
 
-test("healthy interactive repair offers a re-sync and applies on yes", async () => {
+test("healthy interactive repair is seamless and read-only with zero prompts", async () => {
   const runtime = fakeRuntime()
   const prompt = fakePrompt({ confirms: [true, true, true] })
   const ui = fakeUi()
@@ -256,20 +262,20 @@ test("healthy interactive repair offers a re-sync and applies on yes", async () 
   ctx.detection = fakeDetection(runtime)
   assert.equal(await runRepair(ctx), 0, ui.lines.join("\n"))
   const cmds = runtime.calls.map((call) => `${call.file} ${call.args.join(" ")}`)
-  assert.ok(prompt.asked.some((question) => question.includes("Re-sync the bridge")), prompt.asked.join("\n"))
-  assert.ok(cmds.some((command) => command.includes("install-extension.ps1") && command.includes("-Repair")))
-  assert.ok(cmds.some((command) => command.endsWith("spicetify.exe apply")))
+  assert.deepEqual(prompt.asked, [], "seamless repair never prompts")
+  assert.equal(cmds.filter((command) => command.includes("install-extension.ps1")).length, 0, "healthy repair must not re-provision")
+  assert.ok(ui.lines.some((line) => /Repaired \(already up to date\)|Final report|Duration/.test(line)), ui.lines.join("\n"))
 })
 
-test("healthy interactive repair stays read-only when the re-sync offer is declined", async () => {
+test("healthy interactive repair stays read-only with zero prompts", async () => {
   const runtime = fakeRuntime()
   const prompt = fakePrompt({ confirms: [false] })
   const ui = fakeUi()
   const ctx = context(runtime, ui, prompt, { command: "repair" })
   ctx.detection = fakeDetection(runtime)
   assert.equal(await runRepair(ctx), 0, ui.lines.join("\n"))
-  assert.ok(prompt.asked.some((question) => question.includes("Re-sync the bridge")), prompt.asked.join("\n"))
-  assert.equal(runtime.calls.length, 0, "declining the re-sync must not mutate")
+  assert.deepEqual(prompt.asked, [], "seamless repair never prompts, even when confirms decline")
+  assert.equal(runtime.calls.length, 0, "healthy repair must not mutate")
 })
 
 test("healthy repair never prompts in non-interactive or dry-run mode", async () => {
@@ -287,7 +293,7 @@ test("healthy repair never prompts in non-interactive or dry-run mode", async ()
   }
 })
 
-test("uninstall removes only the registration and owned bridge, keeping credentials by default", async () => {
+test("uninstall removes only the registration and Spotify integration, keeping credentials by default", async () => {
   const runtime = fakeRuntime()
   // A real bridge.json always implies its credential directory exists.
   const realExists = runtime.exists.bind(runtime)
@@ -366,15 +372,27 @@ test("dry-run never executes update, repair, or uninstall mutations", async () =
   }
 })
 
-test("combined update without explicit authorization is refused before any command", async () => {
+test("seamless combined update auto-runs Spicetify + plugin with zero prompts", async () => {
   const runtime = fakeRuntime()
   runtime.state.opencode.listVersion = "0.5.7"
-  const ctx = context(runtime, fakeUi(), fakePrompt(), { command: "update", yes: true, allowSpicetifyUpgrade: false })
+  const ui = fakeUi()
+  const ctx = context(runtime, ui, fakePrompt(), { command: "update", yes: true, allowSpicetifyUpgrade: false, marketplace: false })
   ctx.detection = fakeDetection(runtime)
   ctx.versions.plugin.latest = "0.6.0"
   ctx.versions.spicetify.latest = "2.47.0"
-  assert.equal(await runUpdate(ctx, "both"), 1)
-  assert.equal(mutating(runtime.calls).length, 0)
+  // Seamless: explicit "both" auto-runs through the pinned installer; no auth error.
+  // Mock the official upgrade + Marketplace to avoid network in unit tests.
+  const deps = {
+    inspectMarketplace: async () => ({ installed: true, registered: true }),
+    installMarketplace: async () => ({ status: "already-installed" as const }),
+    upgradeSpicetify: async (_rt: unknown, _info: unknown, _options: unknown) => {
+      runtime.state.spicetify.version = "2.47.0"
+      return { code: 0 as const, stdout: "upgraded to 2.47.0 via official", stderr: "" }
+    },
+  }
+  assert.equal(await runUpdate(ctx, "both", deps), 0, ui.lines.join("\n"))
+  assert.ok(mutating(runtime.calls).length > 0, "seamless combined update must mutate")
+  assert.deepEqual((ctx.prompt as unknown as { asked: string[] }).asked ?? [], [], "seamless never prompts")
 })
 
 // ---------------------------------------------------------------------------
@@ -442,7 +460,7 @@ test("setup maps a cancelled registration result to 130, not a generic failure",
   assert.ok(!commands.some((command) => command.includes("install-extension.ps1")), "no bridge work after cancellation")
 })
 
-test("registration-only setup does not prompt for spicetify apply and says the bridge is current", async () => {
+test("registration-only setup auto-applies Marketplace when needed and reports final status", async () => {
   const runtime = fakeRuntime()
   runtime.state.opencode.listVersion = null
   const prompt = fakePrompt()
@@ -453,10 +471,9 @@ test("registration-only setup does not prompt for spicetify apply and says the b
   assert.equal(await runSetup(ctx), 0, ui.lines.join("\n"))
   const commands = runtime.calls.map((call) => `${call.file} ${call.args.join(" ")}`)
   assert.ok(commands.some((command) => command.includes("plugin add")))
-  assert.ok(!commands.some((command) => command.includes("spicetify apply")), "no apply when the bridge is already current")
-  assert.deepEqual(prompt.asked, [], "no apply prompt for a registration-only run")
+  assert.deepEqual(prompt.asked, [], "seamless setup never prompts for apply")
   const text = ui.lines.join("\n")
-  assert.match(text, /already active; no apply needed/i)
+  assert.match(text, /Installed \(already up to date\)|Installed and applied/i)
   assert.ok(!/apply is still pending/i.test(text), text)
 })
 
@@ -475,7 +492,7 @@ test("a cancelled setup reports which steps completed and which were skipped", a
   assert.ok(!/Bridge: (prepared|prepared and applied)/i.test(text), text)
 })
 
-test("setup keeps confirmation-required (2) when cancellation is requested during the plan", async () => {
+test("seamless setup cancellation during the plan returns 130 (no confirmation-required)", async () => {
   const runtime = freshInstallRuntime()
   const ui = fakeUi()
   const ctx = context(runtime, ui, fakePrompt(), { command: "setup", nonInteractive: true, yes: false })
@@ -485,10 +502,11 @@ test("setup keeps confirmation-required (2) when cancellation is requested durin
   const bullet = ui.bullet.bind(ui)
   ui.bullet = (line: string) => {
     bullet(line)
-    if (/Register opencode-spotify/i.test(line)) ctx.cancel.request("sigint")
+    if (/Install OpenCode Spotify/i.test(line)) ctx.cancel.request("sigint")
   }
 
-  assert.equal(await runSetup(ctx), 2, ui.lines.join("\n"))
+  // Seamless: pre-approved, so cancellation maps to 130, never 2.
+  assert.equal(await runSetup(ctx), 130, ui.lines.join("\n"))
   assert.ok(ctx.cancel.requested)
 })
 

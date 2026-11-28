@@ -73,7 +73,7 @@ test("repair view renders a plain plan with statuses, ids, and no ANSI", () => {
   assert.match(text, /\[OK\] 1\. Remove the local development registration/)
   assert.match(text, /\[XX\] 2\. Register opencode-spotify@0\.6\.0 globally \[register-global-plugin\]/)
   assert.match(text, /\(verification only\)/)
-  assert.match(text, /Repair only changes owned state/)
+  assert.match(text, /Repair only changes OpenCode Spotify/)
   assert.match(text, /Project configuration and unrelated plugins are never edited/)
   assert.match(text, /Restart running OpenCode processes/)
   assert.ok(noAnsi(text), "plain repair output must not contain ANSI escapes")
@@ -348,7 +348,7 @@ test("repair announces its step list once through the reporter and renders only 
       `UI repeated the plan step: ${step.description}\n${ui.lines.join("\n")}`,
     )
   }
-  assert.ok(ui.lines.some((line) => /Repair only changes owned state/.test(line)), "notes still render")
+  assert.ok(ui.lines.some((line) => /Repair only changes OpenCode Spotify/.test(line)), "notes still render")
 })
 
 test("repair without a reporter shows the numbered plan list exactly once", async () => {
@@ -360,9 +360,9 @@ test("repair without a reporter shows the numbered plan list exactly once", asyn
 
   assert.equal(await runRepair(ctx), 0, ui.lines.join("\n"))
   const repairSteps = ui.lines.filter((line) =>
-    /^\s*(?:\[[A-Z.]{2}\]\s*)?\d+\.\s+(Register opencode-spotify|Repair the owned bridge)/.test(line),
+    /^\s*(?:\[[A-Z.]{2}\]\s*)?\[\d+\/\d+\]\s+(Install OpenCode Spotify plugin|Repair Spotify integration|Provision Spotify integration)/.test(line),
   )
   assert.equal(repairSteps.length, 2, `the repair plan list must appear once:\n${ui.lines.join("\n")}`)
-  assert.ok(repairSteps.some((line) => /Register opencode-spotify/.test(line)))
-  assert.ok(repairSteps.some((line) => /Repair the owned bridge/.test(line)))
+  assert.ok(repairSteps.some((line) => /Install OpenCode Spotify plugin/.test(line)))
+  assert.ok(repairSteps.some((line) => /Repair Spotify integration|Provision Spotify integration/.test(line)))
 })

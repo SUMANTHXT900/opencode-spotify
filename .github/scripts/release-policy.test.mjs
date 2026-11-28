@@ -153,7 +153,7 @@ test("tag-release accepts the current manifest tag and writes GITHUB_OUTPUT", ()
 
 test("tag-release rejects mismatched tags, non-tag refs and malformed versions", () => {
   // Tag/manifest mismatch rejected (well-formed tag, wrong version).
-  assert.equal(run("tag-release", { REF_TYPE: "tag", TAG_NAME: "v0.6.1" }).status, 1);
+  assert.equal(run("tag-release", { REF_TYPE: "tag", TAG_NAME: "v0.6.2" }).status, 1);
   assert.equal(run("tag-release", { REF_TYPE: "tag", TAG_NAME: "v9.9.9-beta.1" }).status, 1);
   assert.equal(
     runIsolatedTagRelease({ manifestVersion: "0.6.0", tagName: "v0.6.1" }).status, 1,
@@ -223,4 +223,23 @@ test("tag-preflight orders stable releases above their prereleases", () => {
   assert.equal(run("tag-preflight", {
     INPUT_VERSION: "0.6.0-beta.4", INPUT_DIST_TAG: "beta", CURRENT_TAG: "0.6.0",
   }).status, 1);
+});
+
+test("release.yml ends at the GitHub Release with no post-publish CDN polling step (ISS-3)", () => {
+  const releaseYml = readFileSync(
+    new URL("../workflows/release.yml", import.meta.url),
+    "utf8",
+  );
+  // Distinctive markers of the removed polling step must be gone.
+  assert.doesNotMatch(releaseYml, /Verify registry integrity/);
+  assert.doesNotMatch(releaseYml, /poll for CDN indexing/i);
+  assert.doesNotMatch(releaseYml, /not yet indexed/);
+  assert.doesNotMatch(releaseYml, /sleep 15/);
+  // The publish job ends with the GitHub Release step: no step follows it.
+  const tail = releaseYml.slice(
+    releaseYml.indexOf("Create or update GitHub Release"),
+  );
+  assert.notEqual(releaseYml.indexOf("Create or update GitHub Release"), -1);
+  assert.doesNotMatch(tail, /- name: /);
+  assert.match(releaseYml, /Publish the exact verified tarball/);
 });

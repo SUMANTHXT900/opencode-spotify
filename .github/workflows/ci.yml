@@ -1,14 +1,28 @@
 name: CI
 
-# Windows-only verification for the V0.6.0 prerelease line. No Linux or macOS
-# jobs: the installer, Spicetify handling, rendering assertions and the packed
+# Tiered Windows-first verification. No Linux or macOS product jobs: the
+# installer, Spicetify handling, rendering assertions and the packed
 # provisioner smoke are Windows-specific by design.
 #
-# No workflow-level path filtering: both check names below are always emitted
-# for every push/PR so required checks never go silent. Costly runners are
-# still exactly the two windows-2025 jobs below.
+# Tier 0 (docs/repo-meta only: **.md, docs/**, LICENSE, THIRD_PARTY_NOTICES.md,
+# .gitignore, .gitattributes, .editorconfig) matches paths-ignore on
+# push/pull_request and creates no run at all (0s).
 #
-# Reusable: release.yml prepare calls this workflow with
+# Every other run starts with the ubuntu-latest `changes` gate (~5s, pure
+# Node, zero third-party actions): .github/scripts/classify-changes.mjs
+# computes Tier 1 (release.yml / compatibility.yml / .github/scripts/** only
+# -> ubuntu policy checks inside the gate, 0 Windows), Tier 2 (modified
+# plugin/src/cli/** and CLI unit tests only -> 1x checks-unit), or Tier 3
+# (everything else -> full 2x Windows, fail-closed). The gate also handles
+# release dedup: on a plain push, `git tag --points-at HEAD --list
+# 'v[0-9]*.[0-9]*.[0-9]*'` detects a release tag already pointing at HEAD and
+# skips the Windows jobs green (~5s), letting the tag-triggered release.yml
+# run (workflow_call, which always bypasses the skip fail-closed, as does
+# workflow_dispatch) perform the single authoritative Windows pass. Never use
+# `[skip ci]` in release commit messages: GitHub would also skip the
+# tag-triggered release.yml runs.
+#
+# Reusable: release.yml verify calls this workflow with
 # retain_release_candidate=true. The single full verify-package run then
 # retains the exact tarball plus sidecars and a machine-readable proof.json
 # (source SHA, version, digests, verifier identity) and uploads all of them
@@ -18,7 +32,23 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.editorconfig'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES.md'
+      - '.gitignore'
+      - '.gitattributes'
+      - '.editorconfig'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -38,8 +68,67 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  changes:
+    name: Route changes (tier + release dedup)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tier: ${{ steps.route.outputs.tier }}
+      release_tag: ${{ steps.route.outputs.release_tag }}
+      run_checks_unit: ${{ steps.route.outputs.run_checks_unit }}
+      run_render_pack: ${{ steps.route.outputs.run_render_pack }}
+    steps:
+      - name: Check out source (full history + tags for routing)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Classify changes and detect release-tag HEAD
+        id: route
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: node .github/scripts/classify-changes.mjs
+
+      - name: Run workflow policy tests (Tier 1 ubuntu checks)
+        run: |
+          set -euo pipefail
+          node --test .github/scripts/release-policy.test.mjs
+          node --test .github/scripts/classify-changes.test.mjs
+
+      # Tier 1 ubuntu checks: pinned actionlint with Linux shellcheck when the
+      # runner provides it (same 1.7.12 release as actionlint.ps1; SHA-256 is
+      # the upstream linux_amd64 asset digest). No third-party actions.
+      - name: Lint workflows with actionlint (Tier 1 ubuntu checks)
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          AL_DIR="${RUNNER_TEMP}/actionlint-${ACTIONLINT_VERSION}"
+          mkdir -p "$AL_DIR"
+          if [ ! -x "${AL_DIR}/actionlint" ]; then
+            TGZ="${RUNNER_TEMP}/actionlint-linux-amd64.tar.gz"
+            curl -fsSL -o "$TGZ" "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+            ACTUAL="$(sha256sum "$TGZ" | cut -d ' ' -f1)"
+            if [ "$ACTUAL" != "$ACTIONLINT_SHA256" ]; then
+              echo "::error::actionlint release SHA-256 mismatch"
+              exit 1
+            fi
+            tar -xzf "$TGZ" -C "$AL_DIR" actionlint
+            rm -f "$TGZ"
+          fi
+          if command -v shellcheck >/dev/null 2>&1; then
+            "${AL_DIR}/actionlint" -pyflakes=
+          else
+            "${AL_DIR}/actionlint" -shellcheck= -pyflakes=
+          fi
+
   checks-unit:
     name: Static checks and unit tests (Windows)
+    needs: changes
+    if: ${{ needs.changes.outputs.run_checks_unit == 'true' }}
     runs-on: windows-2025
     timeout-minutes: 8
     defaults:
@@ -60,7 +149,9 @@ jobs:
             'plugin/scripts/check-test-accounting.mjs',
             'plugin/scripts/compatibility-candidates.mjs',
             '.github/scripts/validate-release-policy.mjs',
-            '.github/scripts/release-policy.test.mjs'
+            '.github/scripts/release-policy.test.mjs',
+            '.github/scripts/classify-changes.mjs',
+            '.github/scripts/classify-changes.test.mjs'
           ) | Where-Object { -not (Test-Path (Join-Path $env:GITHUB_WORKSPACE $_)) }
           if ($missing) { Write-Error "missing required helper(s): $($missing -join ', ')"; exit 1 }
 
@@ -96,6 +187,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           node --test ../.github/scripts/release-policy.test.mjs
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          node --test ../.github/scripts/classify-changes.test.mjs
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           node scripts/compatibility-candidates.mjs selftest
           if ($LASTEXITCODE -ne 0) { exit 1 }
           pwsh -NoProfile -File ../.github/scripts/actionlint.ps1
@@ -110,6 +203,8 @@ jobs:
 
   render-pack:
     name: Rendering and package verification (Windows + Bun)
+    needs: changes
+    if: ${{ needs.changes.outputs.run_render_pack == 'true' }}
     runs-on: windows-2025
     timeout-minutes: 15
     defaults:

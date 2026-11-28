@@ -8,8 +8,10 @@ import {
   inspectMarketplace,
   installMarketplace,
   listZipEntryNames,
+  MARKETPLACE_LATEST_PAGE_URL,
   resolveMarketplaceRelease,
 } from "../src/cli/marketplace.ts";
+import { clearSpicetifyRedirectCacheForTests } from "../src/cli/spicetify-release.ts";
 import { createCancelToken } from "../src/cli/cancel.ts";
 import type { Runtime } from "../src/cli/types.ts";
 
@@ -242,6 +244,51 @@ test("release resolution validates a .zip asset with the verified prefix", async
     fetcher: (async () => { throw new Error("must not fetch when cancelled"); }) as typeof fetch,
   });
   assert.equal(cancelRes.ok, false);
+});
+
+test("marketplace tag resolves via the quota-free redirect without api.github.com", async () => {
+  clearSpicetifyRedirectCacheForTests();
+  const calls: string[] = [];
+  const redirect = (async (input: unknown, init?: RequestInit) => {
+    calls.push(String(input));
+    assert.equal(init?.method, "HEAD");
+    assert.equal(init?.redirect, "manual");
+    return new Response(null, {
+      status: 302,
+      headers: { location: "https://github.com/spicetify/marketplace/releases/tag/v1.0.0" },
+    });
+  }) as typeof fetch;
+  const ok = await resolveMarketplaceRelease({ fetcher: redirect });
+  assert.equal(ok.ok, true, ok.ok ? "" : ok.error);
+  if (ok.ok) {
+    assert.equal(ok.release.version, "1.0.0");
+    assert.equal(ok.release.tag, "v1.0.0");
+    assert.equal(ok.release.assetName, "marketplace.zip");
+    assert.equal(
+      ok.release.assetUrl,
+      "https://github.com/spicetify/marketplace/releases/download/v1.0.0/marketplace.zip",
+    );
+  }
+  assert.deepEqual(calls, [MARKETPLACE_LATEST_PAGE_URL], "zero api.github.com calls on the redirect path");
+
+  // Untrusted redirect host falls back to the API lookup.
+  clearSpicetifyRedirectCacheForTests();
+  let apiCalls = 0;
+  const evilThenApi = (async (input: unknown) => {
+    if (String(input).includes("api.github.com")) {
+      apiCalls += 1;
+      return jsonResponse(marketplacePayload("v2.5.0"));
+    }
+    return new Response(null, {
+      status: 302,
+      headers: { location: "https://evil.example/marketplace/releases/tag/v9.9.9" },
+    });
+  }) as typeof fetch;
+  const fallback = await resolveMarketplaceRelease({ fetcher: evilThenApi });
+  assert.equal(fallback.ok, true);
+  if (fallback.ok) assert.equal(fallback.release.version, "2.5.0");
+  assert.equal(apiCalls, 1, "untrusted redirect falls back to exactly one API call");
+  clearSpicetifyRedirectCacheForTests();
 });
 
 test("zip traversal entries are rejected before extraction", () => {

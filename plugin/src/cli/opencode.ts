@@ -7,6 +7,8 @@
 import type { CancelToken } from "./cancel.ts"
 import type { CommandResult, ExecOptions, OpenCodeInfo, OpenCodePluginInfo, Runtime } from "./types.ts"
 import { OPERATION_TIMEOUTS, sanitizeDetail } from "./runtime.ts"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { compareVersions } from "./compat.ts"
 
@@ -373,22 +375,33 @@ export function registrationReloadNeeded(
 }
 
 /**
- * Neutral working directory for global plugin queries. `opencode plugin list`
- * resolves project plugins from the cwd, so listing from the caller's project
- * directory would report a project-local checkout as registered. TEMP/TMP fall
- * back to the home directory; the first existing candidate wins.
+ * ISS-4 (revised live): neutral working directory for global plugin queries.
+ * A dedicated stable subdir under os.tmpdir() — never the TEMP root itself:
+ * stray package.json / node_modules files in $env:TEMP shadowed detection
+ * and produced false-negative "Plugin not registered" exits. The directory
+ * is STABLE (not fresh-per-call): live OpenCode 2.4.2 answers
+ * `plugin list` with "No plugins found" for brand-new directories until its
+ * background service warms that cwd context, so a fresh mkdtemp on every
+ * call made every list cold and every verification fail. A `{}` opencode.json
+ * marker is seeded best-effort so the directory always carries project
+ * context (global registrations merge in) while project plugins stay
+ * excluded (the marker names none). Falls back to the homedir only when the
+ * directory cannot be created.
  */
 export function neutralCwd(runtime: Runtime): string {
-  const candidates = [runtime.env.TEMP, runtime.env.TMP, runtime.homedir]
-  for (const candidate of candidates) {
-    if (!candidate) continue
-    try {
-      if (runtime.exists(candidate)) return candidate
-    } catch {
-      // Treat existence-probe failures as "not usable" and keep looking.
-    }
+  const dir = join(tmpdir(), "opencode-spotify-neutral")
+  try {
+    mkdirSync(dir, { recursive: true })
+  } catch {
+    return runtime.homedir
   }
-  return runtime.homedir
+  try {
+    const marker = join(dir, "opencode.json")
+    if (!existsSync(marker)) writeFileSync(marker, "{}", "utf8")
+  } catch {
+    // Marker is best-effort context only; the directory itself is the fix.
+  }
+  return dir
 }
 
 /** Normalize an executable path for comparison only (case-insensitive on Windows). */
@@ -622,6 +635,188 @@ export async function reconcileRegistration(
   return { state: match ? "registered" : "absent", match, outcome: "ok" }
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+/** Best-effort JSONC parse for the global opencode config (comments tolerated). */
+function parseJsoncConfig(raw: string): unknown {
+  try {
+    return JSON.parse(raw)
+  } catch {
+    // Fall through to the comment-stripped attempt.
+  }
+  try {
+    const stripped = raw
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/^[ \t]*\/\/.*$/gm, "")
+      .replace(/,(\s*[}\]])/g, "$1")
+    return JSON.parse(stripped)
+  } catch {
+    return null
+  }
+}
+
+export interface GlobalPluginConfigProbe {
+  /** Config file that was inspected, if one could be located. */
+  path: string | null
+  /** True when the plugin entry is present in the persisted config. */
+  configured: boolean
+  /** Raw plugin entry (e.g. `opencode-spotify@0.6.0`), when configured. */
+  spec: string | null
+}
+
+/**
+ * Collect raw plugin entries from BOTH config keys OpenCode has used:
+ * `plugins` (plural, what OpenCode 2.4.2 persists:
+ * `"plugins": ["opencode-spotify@0.6.0"]`) and the older singular `plugin`.
+ * Entries may be registry-spec strings or objects carrying the spec under
+ * `package` (plus `spec`/`id`/`name` tolerance); a plain object map
+ * (`{ "<id>": "<spec>" }`) contributes its keys and string values.
+ */
+function collectConfigPluginEntries(parsed: unknown): string[] {
+  if (!parsed || typeof parsed !== "object") return []
+  const record = parsed as Record<string, unknown>
+  const raw: unknown[] = []
+  for (const key of ["plugins", "plugin"] as const) {
+    const value = record[key]
+    if (Array.isArray(value)) raw.push(...value)
+    else if (value && typeof value === "object") {
+      for (const [mapKey, mapValue] of Object.entries(value as Record<string, unknown>)) {
+        raw.push(mapKey)
+        if (typeof mapValue === "string") raw.push(mapValue)
+      }
+    }
+  }
+  const specs: string[] = []
+  for (const entry of raw) {
+    if (typeof entry === "string") {
+      specs.push(entry)
+      continue
+    }
+    if (entry && typeof entry === "object") {
+      const obj = entry as Record<string, unknown>
+      for (const key of ["package", "spec", "id", "name"] as const) {
+        if (typeof obj[key] === "string") {
+          specs.push(obj[key] as string)
+          break
+        }
+      }
+    }
+  }
+  return specs
+}
+/**
+ * ISS-4 fallback: inspect the global opencode.json / opencode.jsonc directly
+ * for the plugin entry. `opencode plugin list` can lag, fail, or (live
+ * OpenCode 2.4.2) report "No plugins found" right after a mutation; the
+ * config file is the source of truth it persists. Read-only: no file is
+ * created, modified, or executed.
+ */
+export function inspectGlobalPluginConfig(runtime: Runtime, expectedId: string = PLUGIN_ID): GlobalPluginConfigProbe {
+  const wanted = (expectedId ?? "").trim() || PLUGIN_ID
+  const bareWanted = wanted.replace(/@\d+\.\d+\.\d+.*$/, "")
+  const shortWanted = bareWanted.split("/").pop() ?? bareWanted
+  const fallback = discoverConfigFallback(runtime)
+  const paths: string[] = []
+  if (fallback.path) {
+    paths.push(fallback.path)
+    const alt = fallback.path.endsWith(".jsonc")
+      ? `${fallback.path.slice(0, -1)}`
+      : fallback.path.endsWith(".json")
+        ? `${fallback.path}c`
+        : null
+    if (alt && !paths.includes(alt)) paths.push(alt)
+  }
+  for (const path of paths) {
+    let raw: string
+    try {
+      if (!runtime.exists(path) || !runtime.isFile(path)) continue
+      raw = runtime.readText(path)
+    } catch {
+      continue
+    }
+    const parsed = parseJsoncConfig(raw)
+    if (!parsed || typeof parsed !== "object") continue
+    for (const entry of collectConfigPluginEntries(parsed)) {
+      const bare = entry.replace(/@\d+\.\d+\.\d+.*$/, "")
+      const short = (bare.split("/").pop() ?? bare).trim()
+      if (entry.trim() === wanted || bare.trim() === bareWanted || short === shortWanted) {
+        return { path, configured: true, spec: entry.trim() }
+      }
+    }
+    return { path, configured: false, spec: null }
+  }
+  return { path: fallback.path, configured: false, spec: null }
+}
+
+export interface VerifyRegistrationOptions {
+  cancel?: CancelToken
+  /** Max `plugin list` attempts (default 3, clamped to 1-5). */
+  tries?: number
+  /** Base backoff ms between attempts, doubled per retry (default 150). */
+  delayMs?: number
+  /** Expected plugin id (default PLUGIN_ID). */
+  expectedId?: string
+}
+
+export interface VerifiedRegistration {
+  state: RegistrationState
+  match: PluginListEntry | undefined
+  detail?: string
+  /** True when the verdict came from the config-file fallback, not the list. */
+  viaConfig?: boolean
+  /** Raw config entry observed by the fallback, when any. */
+  configSpec?: string | null
+}
+
+/**
+ * ISS-4: bounded post-mutation verification with retries (up to 3 attempts,
+ * short backoff). A timed-out or failed `plugin list` right after an
+ * add/remove is retried instead of reported as "absent"; when the list keeps
+ * failing, the global opencode.json/opencode.jsonc is inspected as a
+ * fallback (or the real list error is surfaced). Never throws for command
+ * errors; honors the cancellation boundary between attempts.
+ */
+export async function verifyRegistrationWithRetries(
+  runtime: Runtime,
+  options: VerifyRegistrationOptions = {},
+): Promise<VerifiedRegistration> {
+  const tries = Math.max(1, Math.min(options.tries ?? 3, 5))
+  const baseDelay = Math.max(0, options.delayMs ?? 150)
+  const expectedId = (options.expectedId ?? PLUGIN_ID).trim() || PLUGIN_ID
+  let last: { state: RegistrationState; match: PluginListEntry | undefined; detail?: string } = {
+    state: "unknown",
+    match: undefined,
+    detail: "plugin list did not complete",
+  }
+  for (let attempt = 0; attempt < tries; attempt++) {
+    if (options.cancel?.requested) return { state: "unknown", match: undefined, detail: "Cancelled" }
+    const reconciled = await reconcileRegistration(runtime, expectedId, undefined, options.cancel ? { cancel: options.cancel } : {})
+    if (reconciled.state === "registered") return { state: reconciled.state, match: reconciled.match }
+    if (reconciled.detail === "Cancelled") return { state: reconciled.state, match: reconciled.match, detail: reconciled.detail }
+    last = { state: reconciled.state, match: reconciled.match, ...(reconciled.detail ? { detail: reconciled.detail } : {}) }
+    if (attempt + 1 < tries && baseDelay > 0) await sleepMs(baseDelay * 2 ** attempt)
+  }
+  // The list kept failing or reports absent: fall back to the persisted
+  // config before concluding anything.
+  try {
+    const config = inspectGlobalPluginConfig(runtime, expectedId)
+    if (config.configured) {
+      return {
+        state: "registered",
+        match: undefined,
+        viaConfig: true,
+        configSpec: config.spec,
+        detail: `verified via ${config.path ?? "global opencode config"} (plugin list: ${last.detail ?? last.state})`,
+      }
+    }
+  } catch {
+    // Fall through to the list result.
+  }
+  return last
+}
+
 /**
  * Project-aware plugin list: runs `opencode plugin list` from runtime.cwd so
  * project-configured plugins are included. Setup uses this to warn when a
@@ -806,6 +1001,37 @@ export async function inspectOpenCode(runtime: Runtime): Promise<OpenCodeInspect
       }
     } else {
       plugin = { ...emptyPlugin(), state: "absent" }
+    }
+  }
+
+  // Live OpenCode 2.4.2 cold-start: `plugin list` can report "No plugins
+  // found" (or fail outright) while the global config already carries the
+  // plugin. The persisted config is the source of truth the list itself is
+  // derived from: when the list shows nothing but the config names the
+  // plugin, report registered with a via-config detail instead of a false
+  // "not registered". A failed list with no config entry stays "unknown".
+  if (!plugin.registered) {
+    try {
+      const config = inspectGlobalPluginConfig(runtime)
+      if (config.configured && config.spec) {
+        const specVersion = config.spec.match(/@(\d+\.\d+\.\d+.*?)$/)?.[1]?.trim() || null
+        const listNote = listedResult.outcome !== "ok"
+          ? listedResult.detail ?? "plugin list did not complete"
+          : "plugin list showed no registration"
+        plugin = {
+          registered: true,
+          version: specVersion,
+          source: config.spec,
+          local: false,
+          spec: config.spec,
+          state: "registered",
+          owner: classifyPluginRegistration({ id: PLUGIN_ID, version: specVersion ?? "", source: config.spec }),
+          duplicates: [],
+          detail: `verified via ${config.path ?? "global opencode config"} (${listNote})`,
+        }
+      }
+    } catch {
+      // Fall through with the list verdict.
     }
   }
 

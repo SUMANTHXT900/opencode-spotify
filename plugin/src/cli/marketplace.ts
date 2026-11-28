@@ -17,12 +17,16 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SPICETIFY_MARKETPLACE_REPO } from "./compat.ts";
+import { resolveRepoLatestTagViaRedirect } from "./spicetify-release.ts";
 import { OPERATION_TIMEOUTS, sanitizeDetail } from "./runtime.ts";
 import type { CancelToken } from "./cancel.ts";
 import type { Runtime, SpicetifyInfo } from "./types.ts";
 
 export const MARKETPLACE_RELEASES_URL =
   `https://api.github.com/repos/${SPICETIFY_MARKETPLACE_REPO}/releases/latest`;
+/** Quota-free latest-release page: a redirect to `.../releases/tag/<tag>`, no api.github.com call. */
+export const MARKETPLACE_LATEST_PAGE_URL =
+  `https://github.com/${SPICETIFY_MARKETPLACE_REPO}/releases/latest`;
 export const MARKETPLACE_ASSET_PREFIX =
   `https://github.com/${SPICETIFY_MARKETPLACE_REPO}/releases/download/`;
 export const MARKETPLACE_CUSTOM_APP_DIR = "marketplace";
@@ -271,6 +275,37 @@ export async function resolveMarketplaceRelease(
   }
   const nowMs = resolveNowValue(options.now);
   const fetcher = options.fetcher ?? fetch;
+  // Primary path: the quota-free `.../releases/latest` redirect. Zero
+  // `api.github.com` calls, so unauthenticated 60/hr rate limits are never
+  // touched when the redirect answers. The .zip downloads directly from the
+  // tag-scoped URL via the existing allowlisted redirect follower. Any
+  // failure falls through to the API lookup below.
+  const redirectSignals: AbortSignal[] = [AbortSignal.timeout(METADATA_TIMEOUT_MS)];
+  if (options.signal) redirectSignals.push(options.signal);
+  if (options.cancel) redirectSignals.push(options.cancel.signal);
+  const redirect = await resolveRepoLatestTagViaRedirect({
+    fetcher,
+    repo: SPICETIFY_MARKETPLACE_REPO,
+    pageUrl: MARKETPLACE_LATEST_PAGE_URL,
+    strict: false,
+    timeoutMs: METADATA_TIMEOUT_MS,
+    signal: redirectSignals.length === 1 ? redirectSignals[0] : AbortSignal.any(redirectSignals),
+  });
+  if (redirect) {
+    return {
+      ok: true,
+      release: {
+        version: redirect.version,
+        tag: redirect.tag,
+        assetName: "marketplace.zip",
+        assetUrl: `${MARKETPLACE_ASSET_PREFIX}${redirect.tag}/marketplace.zip`,
+        size: null,
+        releaseId: null,
+        publishedAt: null,
+        fetchedAt: nowMs,
+      },
+    };
+  }
   const signals: AbortSignal[] = [AbortSignal.timeout(METADATA_TIMEOUT_MS)];
   if (options.signal) signals.push(options.signal);
   if (options.cancel) signals.push(options.cancel.signal);

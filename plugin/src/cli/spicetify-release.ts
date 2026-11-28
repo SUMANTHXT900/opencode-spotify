@@ -58,7 +58,11 @@ export interface ResolveReleaseInput {
 
 export const SPICETIFY_RELEASES_URL = `https://api.github.com/repos/${SPICETIFY_REPO}/releases/latest`
 
+/** Quota-free latest-release page: a redirect to `.../releases/tag/vX.Y.Z`, no api.github.com call. */
+export const SPICETIFY_LATEST_PAGE_URL = `https://github.com/${SPICETIFY_REPO}/releases/latest`
+
 const RELEASE_TIMEOUT_MS = 12_000
+const REDIRECT_TIMEOUT_MS = 12_000
 const MAX_METADATA_BYTES = 512 * 1024
 const GITHUB_ASSET_PREFIX = `https://github.com/${SPICETIFY_REPO}/releases/download/`
 const STABLE_VERSION = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
@@ -134,6 +138,141 @@ function invalid(error: string): ReleaseResolution {
   return { ok: false, code: "E_RELEASE_INVALID", error }
 }
 
+/**
+ * Per-process reuse of redirect-resolved tags, keyed by repo. One CLI run
+ * resolves `.../releases/latest` at most once per repo: the version check in
+ * main, the installer target resolution, and the post-install verification
+ * all share the first successful redirect instead of fetching it twice.
+ * CLI runs are short-lived single processes, so no TTL is needed.
+ */
+const redirectTagCache = new Map<string, { version: string; tag: string }>()
+
+/** Test seam: reset redirect reuse between redirect-path tests. */
+export function clearSpicetifyRedirectCacheForTests(): void {
+  redirectTagCache.clear()
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308
+}
+
+/**
+ * Strictly validate a `.../releases/latest` redirect target. Only an exact
+ * `https://github.com/<repo>/releases/tag/<tag>` location yields a version;
+ * any other host, path shape, or query/hash is rejected fail-closed (the
+ * caller falls back to the API lookup). With `strict` (default) the tag must
+ * be stable semver; with `strict: false` any non-empty, whitespace-free
+ * single-segment tag is accepted and the leading `v` is stripped for the
+ * version (Marketplace tags are not guaranteed semver).
+ */
+export function parseRepoTagRedirect(
+  location: string | null | undefined,
+  repo: string,
+  strict = true,
+): { version: string; tag: string } | null {
+  if (!location) return null
+  let url: URL
+  try {
+    url = new URL(location)
+  } catch {
+    return null
+  }
+  if (url.protocol !== "https:") return null
+  if (url.hostname.toLowerCase() !== "github.com") return null
+  if (url.search || url.hash) return null
+  const expectedPrefix = `/${repo}/releases/tag/`
+  if (!url.pathname.startsWith(expectedPrefix)) return null
+  let rest = url.pathname.slice(expectedPrefix.length)
+  if (rest.endsWith("/")) rest = rest.slice(0, -1)
+  if (!rest || rest.includes("/")) return null
+  if (strict) {
+    const version = parseStableVersion(rest)
+    if (!version) return null
+    return { version, tag: rest.trim() }
+  }
+  const tag = rest.trim()
+  const version = tag.replace(/^v/i, "").trim()
+  if (!version || /\s/.test(version)) return null
+  return { version, tag }
+}
+
+export interface RedirectTagInput {
+  fetcher?: typeof fetch
+  /** Timeout/cancel signal for the redirect probe. */
+  signal?: AbortSignal
+  repo?: string
+  pageUrl?: string
+  timeoutMs?: number
+  /** False for repos whose tags are not guaranteed stable semver. */
+  strict?: boolean
+}
+
+/**
+ * Resolve the latest tag via the quota-free `.../releases/latest` redirect
+ * (HEAD first, GET fallback when HEAD is rejected with 405/501). Returns null
+ * on any failure so callers fall back to the `api.github.com` lookup. Never
+ * throws and never consumes `api.github.com` quota.
+ */
+export async function resolveRepoLatestTagViaRedirect(
+  input: RedirectTagInput = {},
+): Promise<{ version: string; tag: string } | null> {
+  const repo = input.repo ?? SPICETIFY_REPO
+  const strict = input.strict ?? true
+  const cached = redirectTagCache.get(repo)
+  if (cached) return cached
+  const pageUrl = input.pageUrl ?? `https://github.com/${repo}/releases/latest`
+  const fetcher = input.fetcher ?? fetch
+  const headers = {
+    "User-Agent": "opencode-spotify-installer",
+    "Cache-Control": "no-cache",
+  }
+  const request = async (method: "HEAD" | "GET"): Promise<Response | "retry-get" | null> => {
+    let response: Response
+    try {
+      const signals: AbortSignal[] = [AbortSignal.timeout(input.timeoutMs ?? REDIRECT_TIMEOUT_MS)]
+      if (input.signal) signals.push(input.signal)
+      response = await fetcher(pageUrl, {
+        method,
+        headers,
+        redirect: "manual",
+        signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals),
+      })
+    } catch {
+      return null
+    }
+    if (response.status === 405 || response.status === 501) return "retry-get"
+    if (!isRedirectStatus(response.status)) return null
+    return response
+  }
+
+  let first: Response | "retry-get" | null
+  try {
+    first = await request("HEAD")
+  } catch {
+    return null
+  }
+  let response: Response | null = null
+  if (first === "retry-get" || first === null) {
+    // HEAD reached no redirect endpoint verdict: retry once with GET only
+    // when the method itself was rejected; any other HEAD outcome (a
+    // non-redirect status or a transport failure) falls back to the API.
+    if (first !== "retry-get") return null
+    try {
+      const second = await request("GET")
+      if (second === "retry-get" || second === null) return null
+      response = second
+    } catch {
+      return null
+    }
+  } else {
+    response = first
+  }
+  const parsed = parseRepoTagRedirect(response.headers.get("location"), repo, strict)
+  if (!parsed) return null
+  redirectTagCache.set(repo, parsed)
+  return parsed
+}
+
 function parseAsset(value: unknown): ReleaseAsset | null {
   if (!value || typeof value !== "object") return null
   const record = value as Record<string, unknown>
@@ -168,6 +307,65 @@ export async function resolveSpicetifyRelease(input: ResolveReleaseInput = {}): 
 
   const nowMs = resolveNow(input.now)
   const fetcher = input.fetcher ?? fetch
+
+  // Primary path: the quota-free `.../releases/latest` redirect. Zero
+  // `api.github.com` calls, so unauthenticated 60/hr rate limits are never
+  // touched when the redirect answers. Any failure falls through to the API.
+  const redirect = await resolveRepoLatestTagViaRedirect({
+    fetcher,
+    repo: SPICETIFY_REPO,
+    ...(input.signal ? { signal: input.signal } : {}),
+  })
+  if (redirect) {
+    if (compareVersions(redirect.version, MIN_SPICETIFY) === -1) {
+      return {
+        ok: false,
+        code: "E_RELEASE_UNSUPPORTED",
+        error: `Spicetify ${redirect.version} is older than the supported minimum ${MIN_SPICETIFY}.`,
+      }
+    }
+    const archs: Array<"x64" | "arm64" | "x32"> = ["x64", "arm64", "x32"]
+    const release: SpicetifyRelease = {
+      version: redirect.version,
+      tag: redirect.tag,
+      releaseId: null,
+      publishedAt: null,
+      // Deterministic upstream asset URLs (the official installer downloads
+      // the matching file itself and fails closed on 404). No per-asset API
+      // metadata is needed to name the target.
+      assets: archs.map((arch) => {
+        const name = windowsAssetName(redirect.version, arch)
+        return {
+          name,
+          size: 0,
+          digest: null,
+          url: `${GITHUB_ASSET_PREFIX}v${redirect.version}/${name}`,
+        }
+      }),
+      source: "github",
+      fetchedAt: nowMs,
+    }
+    if (input.requireWindowsAsset) {
+      const arch = releaseArchToken(input.arch)
+      if (!arch) {
+        return {
+          ok: false,
+          code: "E_RELEASE_UNSUPPORTED",
+          error: `The host architecture ${JSON.stringify(input.arch ?? null)} has no reviewed Windows release asset. Automatic installation is refused.`,
+        }
+      }
+      const asset = spicetifyReleaseAsset(release, arch)
+      if (!asset || !asset.url.startsWith(GITHUB_ASSET_PREFIX)) {
+        return {
+          ok: false,
+          code: "E_RELEASE_ASSET",
+          error: `release v${redirect.version} has no ${windowsAssetName(redirect.version, arch)} asset. The install is refused before approval.`,
+        }
+      }
+    }
+    return { ok: true, release }
+  }
+
   const signals: AbortSignal[] = [AbortSignal.timeout(RELEASE_TIMEOUT_MS)]
   if (input.signal) signals.push(input.signal)
 

@@ -385,7 +385,7 @@ export function reportChildOutput(ctx: OperationContext, result: CommandResult):
 function showPlan(ctx: OperationContext, title: string, steps: PlanStep[]): void {
   ctx.ui.section(title)
   steps.forEach((step, index) => {
-    ctx.ui.bullet(`${index + 1}. ${step.description}${step.mutates ? "" : " (verification only)"}`)
+    ctx.ui.bullet(`[${index + 1}/${steps.length}] ${step.description}${step.mutates ? "" : " (verification only)"}`)
   })
 }
 
@@ -760,9 +760,11 @@ export async function maybeApplyBridge(
 }
 
 /**
- * Apply Spicetify changes after bridge preparation. Preparation never applies
- * automatically. Interactive runs ask a separate question even when --yes was
- * supplied; noninteractive runs apply only with --apply --yes.
+ * Apply Spicetify changes after bridge preparation. Seamless default:
+ * Install/Update/Repair auto-apply with zero prompts (backup is created
+ * first inside applyBridge when needed). `--no-apply` is the explicit
+ * opt-out; `--dry-run` never mutates. Uninstall keeps its own confirmation
+ * and never routes through here.
  */
 export async function applyPlanIfRequested(
   ctx: OperationContext,
@@ -770,35 +772,24 @@ export async function applyPlanIfRequested(
 ): Promise<ApplyOutcome> {
   const { options, ui } = ctx
   if (options.dryRun) {
-    if (options.apply) {
-      await executePlan(ctx, "Apply Spicetify changes", steps)
+    if (options.noApply) {
+      ui.dryRun("Leave Spicetify apply skipped (--no-apply); rerun without it to apply")
     } else {
-      ui.dryRun("Leave Spicetify apply pending; rerun with --apply --yes to apply")
+      // Dry-run shows the apply plan without mutating (approved so no prompt).
+      await executePlan(ctx, "Apply Spicetify changes", steps, { approved: true })
     }
     return { code: 0, applied: false, pending: true }
   }
 
-  if (options.apply) {
-    if (options.nonInteractive && !options.yes) {
-      ui.warn("Apply pending: noninteractive mode requires --apply --yes.")
-      return { code: 1, applied: false, pending: true }
-    }
-    const outcome = await executePlan(ctx, "Apply Spicetify changes", steps)
-    if (outcome.status === "completed") return { code: 0, applied: true, pending: false }
-    if (outcome.status === "cancelled") return cancelledApply(ctx, outcome)
-    ui.warn("Apply pending. The bridge is prepared but Spicetify has not been applied.")
-    return { code: 1, applied: false, pending: true }
-  }
-
-  if (options.nonInteractive) {
-    ui.warn("Apply pending: rerun with --apply --yes when ready to apply Spicetify changes.")
+  if (options.noApply) {
+    ui.warn("Apply skipped (--no-apply): the bridge is prepared but Spicetify was not applied. Rerun without --no-apply to apply.")
     return { code: 0, applied: false, pending: true }
   }
 
-  const outcome = await executePlan(ctx, "Apply Spicetify changes", steps, {
-    force: true,
-    question: "Apply Spicetify changes now?",
-  })
+  // Seamless auto-apply: no "Apply Spicetify changes now?" prompt. The plan
+  // runner is pre-approved so Install/Update/Repair never stop for consent.
+  // --apply remains accepted as a legacy alias for the same auto-apply.
+  const outcome = await executePlan(ctx, "Apply Spicetify changes", steps, { approved: true })
   if (outcome.status === "completed") return { code: 0, applied: true, pending: false }
   if (outcome.status === "cancelled") return cancelledApply(ctx, outcome)
   ui.warn("Apply pending. The bridge is prepared but Spicetify has not been applied.")
@@ -821,4 +812,58 @@ function cancelledApply(ctx: OperationContext, outcome: PlanOutcome): ApplyOutco
   }
   ctx.ui.warn("Apply pending. The bridge is prepared; run spicetify apply when ready.")
   return { code: 130, applied: false, pending: true }
+}
+
+/** Format an elapsed duration as `Xs` / `Xm Ys` for the final report. */
+export function formatSeamlessDuration(ms: number): string {
+  const safe = Number.isFinite(ms) && ms >= 0 ? Math.round(ms) : 0
+  const seconds = Math.floor(safe / 1000)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes}m ${seconds % 60}s`
+}
+
+export interface SeamlessFinalReport {
+  /** Overall status line, e.g. "Installed and applied". */
+  status: string
+  pluginVersion: string | null
+  configPath: string | null
+  spicetifyVersion: string | null
+  spicetifyPath: string | null
+  /** Marketplace status: installed / already installed / skipped (--no-marketplace) / failed (non-fatal). */
+  marketplace: string
+  /** Apply & backup status: applied / backup created and applied / already up to date / skipped (--no-apply). */
+  apply: string
+  durationMs: number
+  /** Low-level extras (SHA digests, script revision, port/credential checks) shown only with --verbose. */
+  verboseExtras?: string[]
+}
+
+/**
+ * Detailed final report for Install/Update/Repair. One structured block with
+ * overall status, versions + paths, Marketplace + apply status, elapsed
+ * duration, and a clean 3-line Next Steps block. Low-level digests stay
+ * behind --verbose.
+ */
+export function printSeamlessFinalReport(ctx: OperationContext, report: SeamlessFinalReport): void {
+  const { ui, options } = ctx
+  ui.section(report.status)
+  ui.kv("OpenCode Spotify", `${report.pluginVersion ?? "unknown"} (${report.configPath ?? "config path unknown"})`)
+  ui.kv("Spicetify", `${report.spicetifyVersion ?? "unknown"} (${report.spicetifyPath ?? "binary path unknown"})`)
+  ui.kv("Marketplace", report.marketplace)
+  ui.kv("Spotify apply", report.apply)
+  ui.kv("Duration", formatSeamlessDuration(report.durationMs))
+  if (options.verbose && report.verboseExtras?.length) {
+    for (const extra of report.verboseExtras) ui.line(`  ${extra}`)
+  }
+  ui.line("")
+  ui.line("  Next steps:")
+  ui.bullet("Restart running OpenCode processes (or run `opencode service restart`).")
+  ui.bullet("Open Spotify Desktop + OpenCode and wait for `Spotify \u25CF Connected`.")
+  ui.bullet("Run `npx opencode-spotify doctor` for full diagnostics.")
+}
+
+/** Crisp numbered progress step: `[1/N] Installing Spicetify 2.46.7...`. */
+export function seamlessStep(ctx: OperationContext, index: number, total: number, message: string): void {
+  ctx.ui.line(`  [${index}/${total}] ${message}`)
 }

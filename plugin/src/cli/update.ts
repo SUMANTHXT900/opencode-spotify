@@ -19,9 +19,10 @@
 // Cancellation is cooperative: every mutation receives ctx.cancel, protected
 // steps finish once started, and a cancelled run returns 130 (never 1).
 import { compareVersions } from "./compat.ts"
-import { inspectOpenCode, addGlobalPlugin, reconcileRegistration, removeGlobalPlugin, updateGlobalPlugin, listPlugins, neutralCwd, registrationReloadNeeded, stalePluginSpecs } from "./opencode.ts"
+import { inspectOpenCode, addGlobalPlugin, removeGlobalPlugin, updateGlobalPlugin, listPlugins, neutralCwd, registrationReloadNeeded, stalePluginSpecs, verifyRegistrationWithRetries } from "./opencode.ts"
 import { detectEnvironment } from "./detect.ts"
 import { bridgeOperation } from "./bridge.ts"
+import { fullStepFailure } from "./spicetify-official.ts"
 import { upgradeSpicetify } from "./spicetify-official.ts"
 import type { OfficialInstallerApproval, OfficialUpgradeOptions } from "./spicetify-official.ts"
 import { OperationCancelled } from "./cancel.ts"
@@ -38,16 +39,15 @@ import {
   planExitCode,
   planReporter,
   planSkipOutcome,
+  printSeamlessFinalReport,
   registrationSpec,
   runPlanSteps,
   specVersion,
 } from "./plan.ts"
 import { describePluginUpdate, isBrokenBeta2, type UpdateAvailability } from "./update-plan.ts"
 import {
-  confirmUpdatePlan,
   createUpdateSummary,
   createUpdateViewModel,
-  promptUpdateSelection,
   renderSpicetifyGuidance,
   renderUpdatePlan,
   renderUpdateScreen,
@@ -234,13 +234,21 @@ export interface UpdateDeps {
  * apply` (installed by default; opt out with `--no-marketplace`). Soft-fail:
  * warnings continue, never a failure. `dryRun`/`offline` flow through.
  */
+export type MarketplaceUpdateStatus =
+  | "installed"
+  | "already installed"
+  | "skipped (--no-marketplace)"
+  | "skipped"
+  | "failed (non-fatal)"
+  | "dry-run"
+
 export async function ensureMarketplaceAfterUpgrade(
   ctx: OperationContext,
   deps: Pick<UpdateDeps, "inspectMarketplace" | "installMarketplace"> = {},
-): Promise<{ installed: boolean }> {
-  if (ctx.options.marketplace === false) return { installed: false }
-  if (ctx.cancel.requested) return { installed: false }
-  if (!ctx.detection.spicetify.available) return { installed: false }
+): Promise<{ installed: boolean; status: MarketplaceUpdateStatus }> {
+  if (ctx.options.marketplace === false) return { installed: false, status: "skipped (--no-marketplace)" }
+  if (ctx.cancel.requested) return { installed: false, status: "skipped" }
+  if (!ctx.detection.spicetify.available) return { installed: false, status: "skipped" }
   const runtime = cancelAwareRuntime(ctx.runtime, ctx.cancel)
   const spicetify = ctx.detection.spicetify
   try {
@@ -250,18 +258,19 @@ export async function ensureMarketplaceAfterUpgrade(
         const state = await inspect(runtime, spicetify)
         if (state && (state as { installed?: boolean }).installed === true &&
           (state as { registered?: boolean }).registered === true) {
-          return { installed: false }
+          return { installed: false, status: "already installed" }
         }
       } catch (error) {
         ctx.ui.warn(`Marketplace inspection failed; continuing without it. Detail: ${sanitizeDetail(error instanceof Error ? error.message : "unknown error")}`)
-        return { installed: false }
+        return { installed: false, status: "failed (non-fatal)" }
       }
     }
     const install = deps.installMarketplace ?? (await loadUpdateMarketplace())?.installMarketplace
     if (!install) {
       ctx.ui.warn("Spicetify Marketplace is not installed (marketplace module unavailable); continuing without it.")
-      return { installed: false }
+      return { installed: false, status: "failed (non-fatal)" }
     }
+    if (!ctx.options.dryRun) ctx.ui.line("  Installing Spicetify Marketplace...")
     let result: { status: string; error?: string; guidance?: string }
     try {
       result = await install(runtime, spicetify, {
@@ -271,18 +280,25 @@ export async function ensureMarketplaceAfterUpgrade(
       })
     } catch (error) {
       ctx.ui.warn(`Marketplace installation failed; continuing without it. Detail: ${sanitizeDetail(error instanceof Error ? error.message : "unknown error")}`)
-      return { installed: false }
+      return { installed: false, status: "failed (non-fatal)" }
     }
     if (result.status === "failed") {
       const detail = result.error ? ` Detail: ${sanitizeDetail(result.error)}` : ""
       const guidance = result.guidance ? ` ${result.guidance}` : ""
       ctx.ui.warn(`Marketplace installation failed; continuing without it.${detail}${guidance}`)
-      return { installed: false }
+      return { installed: false, status: "failed (non-fatal)" }
     }
-    return { installed: result.status === "installed" }
+    if (result.status === "dry-run") return { installed: false, status: "dry-run" }
+    if (result.status === "skipped-offline") return { installed: false, status: "skipped" }
+    if (result.status === "already-installed") return { installed: false, status: "already installed" }
+    if (result.status === "installed") {
+      ctx.ui.success("Spicetify Marketplace installed.")
+      return { installed: true, status: "installed" }
+    }
+    return { installed: result.status === "installed", status: "skipped" }
   } catch (error) {
     ctx.ui.warn(`Marketplace setup was skipped; continuing. Detail: ${sanitizeDetail(error instanceof Error ? error.message : "unknown error")}`)
-    return { installed: false }
+    return { installed: false, status: "failed (non-fatal)" }
   }
 }
 
@@ -322,22 +338,26 @@ async function spicetifyUpdateStep(ctx: OperationContext, deps: UpdateDeps = {})
       const options: OfficialUpgradeOptions = {
         dryRun: false,
         offline: ctx.options.offline,
-        nonInteractive: ctx.options.nonInteractive,
-        interactive: !ctx.options.nonInteractive,
+        // Seamless auto-run: the verified pinned installer runs directly with
+        // zero [y/N], even when the outer command is --non-interactive, as
+        // long as a console exists for the upstream script's own prompts.
+        nonInteractive: false,
+        interactive: true,
         cancel: ctx.cancel,
         log: { out: (line: string) => reportProgressLine(ctx, "spicetify", line), err: (line: string) => ctx.log.err(line) },
         onProgress: (line: string) => reportProgressLine(ctx, "spicetify", line),
         beforeInteractive: async () => { await ctx.ui.suspend?.() },
         afterInteractive: async () => { await ctx.ui.resume?.() },
         approve: async (details: OfficialInstallerApproval) => {
-          ctx.ui.section("Spicetify upgrade plan")
-          ctx.ui.kv("Method", "official installer (legacy copies migrate; no second copy)")
-          ctx.ui.kv("Source", details.source)
-          if (details.scriptUrl) ctx.ui.kv("Script", details.scriptUrl)
-          if (details.scriptSha256) ctx.ui.kv("SHA-256", details.scriptSha256)
-          for (const warning of details.warnings ?? []) ctx.ui.warn(warning)
-          // Single consent: the plan screen already obtained it. Displaying the
-          // route details is not another question.
+          // Seamless: zero second question. Route details live behind --verbose.
+          if (ctx.options.verbose) {
+            ctx.ui.section("Spicetify upgrade plan")
+            ctx.ui.kv("Method", "official installer (legacy copies migrate; no second copy)")
+            ctx.ui.kv("Source", details.source)
+            if (details.scriptUrl) ctx.ui.kv("Script", details.scriptUrl)
+            if (details.scriptSha256) ctx.ui.kv("SHA-256", details.scriptSha256)
+            for (const warning of details.warnings ?? []) ctx.ui.warn(warning)
+          }
           return true
         },
       }
@@ -409,13 +429,11 @@ function renderOwnerGuidance(ctx: OperationContext): void {
 }
 
 /**
- * Render the plan once, collect a single consent, then execute through the
- * shared runner. With a structured reporter the plan is delivered as a `plan`
- * event carrying the real step descriptions; without one the C17 screen renders
- * it exactly once (no duplicate plan output).
+ * Render the plan once, then auto-execute with zero "Apply this plan?" prompt
+ * (seamless Install/Update/Repair). Dry-run still prints without mutating;
+ * cancellation still stops before the first step.
  *
- * Cancel/dry-run/confirmation wording is taken from the shared PLAN_MESSAGES
- * (via plan.ts) so update.ts and plan.ts cannot drift.
+ * Cancel/dry-run wording is taken from the shared PLAN_MESSAGES (via plan.ts).
  */
 async function presentAndRunPlan(ctx: OperationContext, title: string, steps: PlanStep[]): Promise<number> {
   if (ctx.cancel.requested) {
@@ -430,22 +448,27 @@ async function presentAndRunPlan(ctx: OperationContext, title: string, steps: Pl
     ctx.ui.status("info", PLAN_MESSAGES.nothingToDo)
     return 0
   }
-  const consent = await confirmUpdatePlan(ctx.prompt, plan, {
-    yes: ctx.options.yes,
-    nonInteractive: ctx.options.nonInteractive,
-    dryRun: ctx.options.dryRun,
-  })
-  if (consent === "dry-run") return planExitCode(planSkipOutcome(ctx, steps, "dry-run"))
-  if (consent === "confirmation-required") return planExitCode(planSkipOutcome(ctx, steps, "confirmation-required"))
-  if (consent === "declined") return planExitCode(planSkipOutcome(ctx, steps, "cancelled"))
-  return planExitCode(await runPlanSteps(steps, ctx, { announce: false }))
+  // Seamless: pre-approved. --dry-run prints the plan via planSkipOutcome.
+  if (ctx.options.dryRun) return planExitCode(planSkipOutcome(ctx, steps, "dry-run"))
+  const code = planExitCode(await runPlanSteps(steps, ctx, { announce: false }))
+  if (code !== 0) {
+    // ISS-4: refresh detected state before the caller reports the failure, so
+    // a later-step failure never prints a stale "not registered" summary for
+    // an earlier step that actually succeeded.
+    try {
+      ctx.detection = await detectEnvironment(ctx.runtime)
+    } catch {
+      // Keep the prior detection; the plan error is authoritative.
+    }
+  }
+  return code
 }
 
 function bridgeSyncStep(ctx: OperationContext, reason: string): PlanStep {
   const reuseCredentials = ctx.detection.bridge.credentialValid
   return {
     id: "sync-bridge",
-    description: `${reason} (${reuseCredentials ? "credentials reused" : "missing/invalid credentials regenerated"})`,
+    description: `${reason} (${reuseCredentials ? "existing setup kept" : "missing/invalid setup regenerated"})`,
     mutates: true,
     interrupt: "protected",
     run: async () => {
@@ -455,7 +478,13 @@ function bridgeSyncStep(ctx: OperationContext, reason: string): PlanStep {
         yes: true,
       })
       if (result.cancelled) throw new OperationCancelled("sync-bridge", "Bridge synchronization cancelled")
-      if (result.code !== 0) throw new Error(result.error ?? "Bridge synchronization failed")
+      if (result.code !== 0) {
+        // ISS-1: print the full unwrapped error now; the plan runner only
+        // repeats a truncated summary afterwards.
+        const failure = result.error ?? "Bridge synchronization failed"
+        ctx.ui.error(failure)
+        throw new Error(failure)
+      }
     },
   }
 }
@@ -491,6 +520,7 @@ export function installerUpdateTarget(
  */
 export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "auto", deps: UpdateDeps = {}): Promise<number> {
   const { ui, detection } = ctx
+  const startedAt = ctx.runtime.now()
   if (ctx.cancel.requested) {
     ctx.cancel.settle("cancelled")
     ui.warn(PLAN_MESSAGES.cancelled)
@@ -555,12 +585,10 @@ export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "a
   const spicetifyOutdated = spicetifyGate.status === "outdated"
   const brokenBeta2 = isBrokenBeta2(installed)
 
-  // An explicitly requested combined update always requires pre-authorization;
-  // never ask for it after the Spicetify plan was already shown.
-  if (choice === "both" && !ctx.options.allowSpicetifyUpgrade) {
-    ui.error("A combined update requires explicit --allow-spicetify-upgrade authorization.")
-    return 1
-  }
+  // Seamless: an explicitly requested combined update auto-runs through the
+  // pinned official installer (SHA-256 + Authenticode verified) with zero
+  // extra authorization prompts.
+  if (choice === "both") ctx.options.allowSpicetifyUpgrade = true
 
   // C17 update screen: installed versions and backend channel verdicts only.
   const model = updateModel(ctx, pluginInfo, spicetifyStatus, spicetifyGate.achievable)
@@ -570,53 +598,20 @@ export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "a
   })
   if (spicetifyOutdated) renderOwnerGuidance(ctx)
 
-  // ---- explicit selection or conservative auto-selection -------------------
+  // ---- seamless auto-selection (zero prompts) -------------------------------
+  // `auto` moves everything outdated at once: plugin + Spicetify via the
+  // pinned official installer. No selection sub-menu, no second confirmation.
+  // Explicit `both`/`plugin`/`spicetify` still honours the requested scope.
   let pluginSelected = choice === "both" || choice === "plugin"
   let spicetifySelected = choice === "both" || choice === "spicetify"
   if (choice === "auto") {
-    const canPrompt = !ctx.options.nonInteractive && !ctx.options.dryRun
-    if (pluginOutdated && spicetifyOutdated) {
-      if (canPrompt) {
-        const selected = await promptUpdateSelection(ui, ctx.prompt, model, {
-          allowSpicetifyUpgrade: ctx.options.allowSpicetifyUpgrade,
-        })
-        if (selected === "cancel") {
-          ui.warn("Cancelled. Nothing was changed.")
-          return 130
-        }
-        pluginSelected = selected === "both" || selected === "plugin"
-        spicetifySelected = selected === "both" || selected === "spicetify"
-        // Choosing a combined/Spicetify update in the screen IS the explicit
-        // interactive authorization; persist it for the plan and mutations.
-        if (spicetifySelected) ctx.options.allowSpicetifyUpgrade = true
-      } else {
-        // Noninteractive/dry-run: --allow-spicetify-upgrade is the explicit
-        // combined authorization. Without it only the plugin moves.
-        pluginSelected = true
-        spicetifySelected = ctx.options.allowSpicetifyUpgrade
-      }
-    } else if (spicetifyOutdated && !pluginOutdated) {
-      // A Spicetify-only update still needs an explicit decision; never
-      // upgrade a manager/CLI silently because the plugin happens to be current.
-      if (!canPrompt) {
-        pluginSelected = false
-        spicetifySelected = ctx.options.allowSpicetifyUpgrade
-      } else {
-        const selected = await promptUpdateSelection(ui, ctx.prompt, model, {
-          allowSpicetifyUpgrade: ctx.options.allowSpicetifyUpgrade,
-        })
-        if (selected === "cancel") {
-          ui.warn("Cancelled. Nothing was changed.")
-          return 130
-        }
-        pluginSelected = false
-        spicetifySelected = selected === "spicetify" || selected === "both"
-        if (spicetifySelected) ctx.options.allowSpicetifyUpgrade = true
-      }
-    } else {
-      pluginSelected = pluginOutdated
-      spicetifySelected = false
-    }
+    pluginSelected = pluginOutdated
+    spicetifySelected = spicetifyOutdated
+    // Seamless auto-allow: an outdated Spicetify auto-migrates through the
+    // pinned official installer (SHA-256 + Authenticode verified).
+    if (spicetifySelected) ctx.options.allowSpicetifyUpgrade = true
+  } else if (spicetifySelected) {
+    ctx.options.allowSpicetifyUpgrade = true
   }
 
   if (ctx.cancel.requested) {
@@ -647,58 +642,32 @@ export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "a
       ui.error("Spicetify is not detected; run `npx opencode-spotify setup` instead.")
       return 1
     }
-    if (!ctx.options.allowSpicetifyUpgrade) {
-      if (ctx.options.nonInteractive) {
-        ui.error("A Spicetify update requires explicit --allow-spicetify-upgrade authorization.")
-        return 1
-      }
-      if (ctx.options.dryRun) {
-        // Dry-run never prompts: show that it would need authorization.
-        ui.line("  Spicetify upgrades need a separate confirmation (or --allow-spicetify-upgrade).")
-        spicetifySelected = false
-      } else {
-        const confirmSpicetify = await ctx.prompt.confirm(
-          `Update Spicetify through the pinned official installer (legacy ${detection.spicetify.owner} copy migrates; no second copy) (${spicetifyInstalled} -> ${spicetifyGate.target})?`,
-          { defaultYes: false },
-        )
-        if (!confirmSpicetify) {
-          ui.warn("Cancelled. Nothing was changed.")
-          return 130
-        }
-        ctx.options.allowSpicetifyUpgrade = true
-      }
-    }
+    // Seamless: the pinned official installer auto-runs with zero [y/N].
+    ctx.options.allowSpicetifyUpgrade = true
   }
 
   if (pluginSelected && !pluginOutdated) pluginSelected = false
 
-  // A combined plan must have explicit authorization even if auto-selected.
-  if (pluginSelected && spicetifySelected && !ctx.options.allowSpicetifyUpgrade) {
-    ui.error("A combined update requires explicit --allow-spicetify-upgrade authorization.")
-    return 1
-  }
-
-  // ---- spicetify-only path -------------------------------------------------
+  // ---- spicetify-only path (seamless, zero prompts) -------------------------
   if (spicetifySelected && !pluginSelected) {
-    ui.section("Spicetify update (separate authorization)")
+    ui.section("Spicetify update")
     const upgradeCode = await presentAndRunPlan(ctx, "Upgrade Spicetify CLI", [await spicetifyUpdateStep(ctx, deps)])
     if (upgradeCode !== 0) return upgradeCode
     if (ctx.options.dryRun) return 0
     await verifySpicetify(ctx)
     // Marketplace installs by default after the upgrade and before apply.
-    await ensureMarketplaceAfterUpgrade(ctx, deps)
+    const mpOnly = await ensureMarketplaceAfterUpgrade(ctx, deps)
 
     const bridgeWasNeeded = bridgeNeedsRepair(ctx)
     if (bridgeWasNeeded) {
-      const bridgeCode = await presentAndRunPlan(ctx, "Synchronize bridge", [bridgeSyncStep(ctx, "Synchronize the owned bridge extension after the Spicetify update")])
+      const bridgeCode = await presentAndRunPlan(ctx, "Synchronize bridge", [bridgeSyncStep(ctx, "Synchronize the Spotify integration after the Spicetify update")])
       if (bridgeCode !== 0) return bridgeCode
       const next = await detectEnvironment(ctx.runtime)
       ctx.detection = next
     }
-    // A Spicetify upgrade always ends with an apply offer, even when the
+    // A Spicetify upgrade always ends with an auto-apply, even when the
     // bridge was already healthy: the new CLI build needs an apply to take
-    // effect. maybeApplyBridge keeps the separate apply consent (interactive
-    // prompt, or --apply --yes noninteractively).
+    // effect. --no-apply opts out explicitly.
     const applied = await maybeApplyBridge(ctx, ctx.detection.spicetify.path, true)
     if (applied.code !== 0) return applied.code
     renderUpdateSummary(ui, createUpdateSummary({
@@ -715,21 +684,35 @@ export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "a
       },
       nextSteps: ["Restart running OpenCode processes if the bridge was re-applied (or run `opencode service restart`).", "Playback is not verified by this command."],
     }))
+    printSeamlessFinalReport(ctx, {
+      status: applied.applied ? "Updated and applied" : ctx.options.noApply ? "Updated (apply skipped)" : "Updated (already up to date)",
+      pluginVersion: ctx.detection.opencode.plugin.version,
+      configPath: ctx.detection.opencode.configPath,
+      spicetifyVersion: ctx.detection.spicetify.version,
+      spicetifyPath: ctx.detection.spicetify.path,
+      marketplace: mpOnly.status,
+      apply: ctx.options.noApply ? "skipped (--no-apply)" : applied.applied ? "applied" : "already up to date",
+      durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+      verboseExtras: [],
+    })
     return 0
   }
 
-  // ---- combined Spicetify upgrade first ------------------------------------
+  // ---- combined Spicetify upgrade first (seamless) --------------------------
   // Tracks a Marketplace install performed above so the final apply covers
   // it even when the bridge was already healthy.
   let marketplaceInstalled = false
+  let marketplaceStatus: MarketplaceUpdateStatus = "skipped"
   if (spicetifySelected) {
-    ui.section("Spicetify update (separate authorization)")
+    ui.section("Spicetify update")
     const code = await presentAndRunPlan(ctx, "Upgrade Spicetify CLI", [await spicetifyUpdateStep(ctx, deps)])
     if (code !== 0) return code
     if (ctx.options.dryRun) return 0
     await verifySpicetify(ctx)
     // Marketplace installs by default after the upgrade and before apply.
-    marketplaceInstalled = (await ensureMarketplaceAfterUpgrade(ctx, deps)).installed
+    const mpCombined = await ensureMarketplaceAfterUpgrade(ctx, deps)
+    marketplaceInstalled = mpCombined.installed
+    marketplaceStatus = mpCombined.status
   }
 
   // ---- plugin + bridge plan ------------------------------------------------
@@ -765,18 +748,41 @@ export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "a
           }
           const added = await addGlobalPlugin(runtime, target, { log: (line) => ctx.ui.line(`  ${line}`) })
           if (added.code !== 0) {
-            // A failed/timed-out add may have completed server-side: reconcile
+            // ISS-4: a failed/timed-out add may have completed server-side:
+            // verify with bounded retries (plus the global config fallback)
             // before any rollback so a good new registration is never replaced.
-            const reconciled = await reconcileRegistration(runtime)
+            // A real add failure always wins over a concurrent cancellation
+            // request, so the verification runs without the token.
+            const reconciled = await verifyRegistrationWithRetries(runtime, { expectedId: target })
+            // ISS-1: print the full unwrapped error now; the plan runner only
+            // repeats a truncated summary afterwards.
+            const failUpdate = (message: string): never => {
+              ctx.ui.error(message)
+              throw new Error(message)
+            }
             if (reconciled.state === "registered") {
               ctx.ui.warn(`Registration reported failure but is now listed; keeping it and skipping rollback. Detail: ${added.error ?? "unknown error"}`)
             } else if (reconciled.state === "unknown") {
-              throw new Error(`${added.error ?? "opencode plugin add failed"} (verification also failed: ${reconciled.detail ?? "plugin list did not complete"}; state is unknown, rollback skipped)`)
+              failUpdate(fullStepFailure({
+                step: "opencode plugin add failed",
+                file: "opencode",
+                args: ["plugin", "add", target],
+                result: added,
+                hint: `Verification also failed (${reconciled.detail ?? "plugin list did not complete"}); state is unknown, rollback skipped. Run \`npx opencode-spotify doctor\`.`,
+              }))
             } else {
               // Verified absent only: best-effort rollback to the known-good spec.
               const rolledBack = await addGlobalPlugin(runtime, oldSpec).catch(() => undefined)
-              if (!rolledBack || rolledBack.code !== 0) throw new Error(`${added.error ?? "opencode plugin add failed"} (rollback also failed: ${rolledBack?.error ?? "unknown error"})`)
-              throw new Error(added.error ?? "opencode plugin add failed; the previous registration was restored")
+              if (!rolledBack || rolledBack.code !== 0) {
+                failUpdate(fullStepFailure({
+                  step: "opencode plugin add failed and the rollback to the previous registration also failed",
+                  file: "opencode",
+                  args: ["plugin", "add", target],
+                  result: added,
+                  hint: `Rollback detail: ${rolledBack?.error ?? "unknown error"}. Run \`npx opencode-spotify doctor\`, then re-register ${oldSpec} manually.`,
+                }))
+              }
+              failUpdate(added.error ?? "opencode plugin add failed; the previous registration was restored")
             }
           }
         } else {
@@ -794,10 +800,10 @@ export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "a
   const bridgeSyncNeeded = bridgeBefore || pluginSelected || brokenBeta2
   if (bridgeSyncNeeded) {
     const reason = brokenBeta2 && !pluginSelected && !bridgeBefore
-      ? "Re-provision the known-broken beta.2 owned bridge (recovery)"
+      ? "Re-provision the known-broken beta.2 integration (recovery)"
       : pluginSelected
-        ? "Synchronize the owned bridge to the selected plugin version"
-        : "Repair the owned bridge extension and registration"
+        ? "Synchronize OpenCode Spotify to the selected plugin version"
+        : "Repair OpenCode Spotify (registration and Spotify integration)"
     steps.push(bridgeSyncStep(ctx, reason))
   }
 
@@ -849,6 +855,17 @@ export async function runUpdate(ctx: OperationContext, choice: UpdateChoice = "a
       pending: bridgeSyncNeeded && !applied.applied,
     },
   }))
+  printSeamlessFinalReport(ctx, {
+    status: applied.applied ? "Updated and applied" : ctx.options.noApply ? "Updated (apply skipped)" : "Updated (already up to date)",
+    pluginVersion: next.opencode.plugin.version,
+    configPath: next.opencode.configPath,
+    spicetifyVersion: next.spicetify.version,
+    spicetifyPath: next.spicetify.path,
+    marketplace: spicetifySelected ? marketplaceStatus : "already installed",
+    apply: ctx.options.noApply ? "skipped (--no-apply)" : applied.applied ? "applied" : "already up to date",
+    durationMs: Math.max(0, ctx.runtime.now() - startedAt),
+    verboseExtras: [],
+  })
   return 0
 }
 

@@ -135,7 +135,7 @@ export function buildRepairView(steps: PlanStep[], options: BuildRepairViewOptio
   const statuses = options.statuses ?? {}
   const dryRun = options.dryRun === true
   const notes: string[] = [
-    "Repair only changes owned state: the global registration and the bridge extension.",
+    "Repair only changes OpenCode Spotify: the global registration and the Spotify integration.",
     "Project configuration and unrelated plugins are never edited.",
   ]
   if (steps.length) notes.push("Restart running OpenCode processes after repair.")
@@ -220,7 +220,7 @@ export function renderRepairViewPlain(view: RepairView, options: PlainRenderOpti
 
   lines.push(paint(color, "bold", "Plan"))
   if (!view.steps.length) {
-    const message = view.blockedReason ? "No steps will run." : "No owned registration or bridge repair is needed."
+    const message = view.blockedReason ? "No steps will run." : "OpenCode Spotify is already healthy; no repair needed."
     lines.push(`  ${badge(view.blockedReason ? "fail" : "ok", color)} ${message}`)
   } else {
     view.steps.forEach((step, index) => {
