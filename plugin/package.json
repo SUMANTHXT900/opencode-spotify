@@ -30,9 +30,9 @@
     "build:cli": "tsc -p tsconfig.cli.json && tsc -p tsconfig.provision.json"
   },
   "dependencies": {
-    "@opencode/plugin": "2.3.0",
-    "@opentui/core": "0.9.0",
-    "@opentui/solid": "0.9.0",
+    "@opencode/plugin": "2.4.1",
+    "@opentui/core": "0.9.9",
+    "@opentui/solid": "0.9.9",
     "solid-js": "1.9.19",
     "ws": "^8.23.0"
   },
